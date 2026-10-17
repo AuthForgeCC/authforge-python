@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import re
@@ -1539,9 +1540,11 @@ class HwidV2Tests(unittest.TestCase):
         self.assertEqual(client.get_hwid(), "custom-hwid")
 
     def test_read_os_machine_id_never_raises(self) -> None:
-        with patch.object(authforge.subprocess, "run", side_effect=OSError("boom")), patch(
-            "builtins.open", side_effect=OSError("boom")
-        ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(authforge.subprocess, "run", side_effect=OSError("boom")))
+            stack.enter_context(patch("builtins.open", side_effect=OSError("boom")))
+            if sys.platform == "win32":
+                stack.enter_context(patch("winreg.OpenKey", side_effect=OSError("boom")))
             self.assertIsNone(authforge._read_os_machine_id())
 
     @unittest.skipUnless(sys.platform == "darwin", "live IOPlatformUUID check runs on macOS only")
