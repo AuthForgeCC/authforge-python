@@ -621,6 +621,100 @@ def is_transient_error(error: Union[str, BaseException, None]) -> bool:
     return code not in DEFINITIVE_ERROR_CODES
 
 
+# HWID v2: sha256("authforge-hwid-v2|" + app_id + "|" + machine_id), where machine_id is
+# the OS machine id (macOS IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid).
+# Every SDK derives the same value; conformance is pinned by hwid_vectors.json.
+HWID_V2_PREFIX = "authforge-hwid-v2|"
+_MACHINE_ID_COMMAND_TIMEOUT = 2
+_LINUX_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
+_MACHINE_ID_RE = re.compile(r"[0-9a-f-]+")
+_ALL_ZERO_MACHINE_ID_RE = re.compile(r"[0-]+")
+_IOREG_PLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
+_ASCII_WS_SPLIT_RE = re.compile(r"[ \t\r\n]+")
+
+
+def hwid_from_machine_id(app_id: str, machine_id: str) -> str:
+    """Derive the HWID from an already-normalized machine id (or a ``legacy:`` fallback id)."""
+    material = f"{HWID_V2_PREFIX}{app_id}|{machine_id}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def normalize_machine_id(raw: Optional[str]) -> Optional[str]:
+    """Trim and lowercase an OS machine id; ``None`` when it is not a usable id."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip(" \t\r\n")
+    # ASCII-only lowercasing; the character check below rejects anything non-ASCII.
+    value = "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in value)
+    if len(value) < 8 or len(value) > 128:
+        return None
+    if not _MACHINE_ID_RE.fullmatch(value):
+        return None
+    if _ALL_ZERO_MACHINE_ID_RE.fullmatch(value):
+        return None
+    return value
+
+
+def parse_ioreg_platform_uuid(output: Optional[str]) -> Optional[str]:
+    """Extract IOPlatformUUID from ``ioreg -rd1 -c IOPlatformExpertDevice`` output."""
+    if not isinstance(output, str):
+        return None
+    match = _IOREG_PLATFORM_UUID_RE.search(output)
+    return match.group(1) if match else None
+
+
+def parse_reg_query_machine_guid(output: Optional[str]) -> Optional[str]:
+    """Extract MachineGuid from ``reg.exe query ... /v MachineGuid`` output."""
+    if not isinstance(output, str):
+        return None
+    for line in re.split(r"\r?\n", output):
+        tokens = [t for t in _ASCII_WS_SPLIT_RE.split(line) if t]
+        if len(tokens) >= 3 and tokens[0].lower() == "machineguid" and tokens[1] == "REG_SZ":
+            return tokens[2]
+    return None
+
+
+def _read_os_machine_id() -> Optional[str]:
+    """The normalized OS machine id, or ``None``. Never raises."""
+    try:
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True,
+                text=True,
+                timeout=_MACHINE_ID_COMMAND_TIMEOUT,
+            )
+            if result.returncode != 0:
+                return None
+            return normalize_machine_id(parse_ioreg_platform_uuid(result.stdout))
+        if sys.platform.startswith("linux"):
+            for path in _LINUX_MACHINE_ID_PATHS:
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                        machine_id = normalize_machine_id(handle.read())
+                except Exception:
+                    continue  # missing or unreadable: try the next source
+                if machine_id:
+                    return machine_id
+            return None
+        if sys.platform == "win32":
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Cryptography",
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as key:
+                value, value_type = winreg.QueryValueEx(key, "MachineGuid")
+            if value_type != winreg.REG_SZ or not isinstance(value, str):
+                return None
+            return normalize_machine_id(value)
+    except Exception:
+        pass  # fall through to the legacy fingerprint
+    return None
+
+
 def _warn(message: str) -> None:
     # sys.stderr is None under pythonw, and a closed stream must not stop check-ins.
     stream = sys.stderr
@@ -1414,6 +1508,11 @@ class AuthForgeClient:
         return obj
 
     def _get_hwid(self) -> str:
+        machine_id = _read_os_machine_id() or "legacy:" + self._legacy_fingerprint()
+        return hwid_from_machine_id(self.app_id, machine_id)
+
+    # Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
+    def _legacy_fingerprint(self) -> str:
         mac = self._safe_mac_address()
         cpu = self._safe_cpu_info()
         disk = self._safe_disk_serial()

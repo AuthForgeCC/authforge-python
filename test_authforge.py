@@ -7,6 +7,8 @@ import io
 import json
 import re
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1478,6 +1480,86 @@ class SelfServeActivationTests(unittest.TestCase):
             self.assertIn(code, authforge.DEFINITIVE_ERROR_CODES)
         self.assertTrue(authforge.is_transient_error("unexpected_response"))
         self.assertTrue(authforge.is_transient_error("file_write_failed"))
+
+
+class HwidV2Tests(unittest.TestCase):
+    """HWID v2 against the shared hwid_vectors.json."""
+
+    DUMMY_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        path = Path(__file__).resolve().parent / "hwid_vectors.json"
+        with path.open(encoding="utf-8") as handle:
+            cls.vectors = json.load(handle)
+
+    def _make_client(self, app_id: str = "test-app", **kwargs) -> AuthForgeClient:
+        return AuthForgeClient(app_id=app_id, app_secret=None, public_key=self.DUMMY_KEY, **kwargs)
+
+    def test_prefix_matches_vectors(self) -> None:
+        self.assertEqual(self.vectors["version"], 2)
+        self.assertEqual(authforge.HWID_V2_PREFIX, self.vectors["prefix"])
+
+    def test_hwid_vectors(self) -> None:
+        for case in self.vectors["hwid"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(authforge.hwid_from_machine_id(case["appId"], case["machineId"]), case["hwid"])
+
+    def test_normalize_vectors(self) -> None:
+        for case in self.vectors["normalize"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(authforge.normalize_machine_id(case["raw"]), case["expect"])
+
+    def test_ioreg_vectors(self) -> None:
+        for case in self.vectors["ioreg"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(authforge.parse_ioreg_platform_uuid(case["output"]), case["expect"])
+
+    def test_reg_query_vectors(self) -> None:
+        for case in self.vectors["regQuery"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(authforge.parse_reg_query_machine_guid(case["output"]), case["expect"])
+
+    def test_uses_os_machine_id_when_available(self) -> None:
+        machine_id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+        with patch.object(authforge, "_read_os_machine_id", return_value=machine_id):
+            client = self._make_client()
+        self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", machine_id))
+
+    def test_falls_back_to_legacy_fingerprint(self) -> None:
+        with patch.object(authforge, "_read_os_machine_id", return_value=None), patch.object(
+            AuthForgeClient, "_legacy_fingerprint", return_value="abc123"
+        ):
+            client = self._make_client()
+        self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:abc123"))
+
+    def test_override_bypasses_derivation(self) -> None:
+        with patch.object(authforge, "_read_os_machine_id", side_effect=AssertionError("must not run")):
+            client = self._make_client(hwid_override="  custom-hwid  ")
+        self.assertEqual(client.get_hwid(), "custom-hwid")
+
+    def test_read_os_machine_id_never_raises(self) -> None:
+        with patch.object(authforge.subprocess, "run", side_effect=OSError("boom")), patch(
+            "builtins.open", side_effect=OSError("boom")
+        ):
+            self.assertIsNone(authforge._read_os_machine_id())
+
+    @unittest.skipUnless(sys.platform == "darwin", "live IOPlatformUUID check runs on macOS only")
+    def test_live_macos_hwid_matches_ioreg(self) -> None:
+        output = subprocess.run(
+            ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout
+        machine_id = authforge.normalize_machine_id(authforge.parse_ioreg_platform_uuid(output))
+        self.assertIsNotNone(machine_id)
+        first = self._make_client().get_hwid()
+        second = self._make_client().get_hwid()
+        self.assertEqual(first, second)
+        self.assertEqual(first, authforge.hwid_from_machine_id("test-app", machine_id))
+
 
 if __name__ == "__main__":
     unittest.main()
