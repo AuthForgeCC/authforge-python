@@ -88,7 +88,7 @@ _ACTIVATION_REQUEST_VERSION = 1
 _ACTIVATION_REQUEST_TYP = "authforge-activation-request"
 _BEGIN_ACTIVATION_REQUEST = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----"
 _END_ACTIVATION_REQUEST = "-----END AUTHFORGE ACTIVATION REQUEST-----"
-_SDK_TAG = "python/1.5.0"
+_SDK_TAG = "python/2.0.0"
 _ARMOR_LINE_WIDTH = 64
 _MAX_REQUEST_HWID = 256
 _MAX_REQUEST_MACHINE_NAME = 128
@@ -1334,7 +1334,8 @@ class AuthForgeClient:
         }
         if self.ttl_seconds is not None:
             body["ttlSeconds"] = self.ttl_seconds
-        response_obj = self._post_json("/auth/validate", body)
+        # Network failures surface once, as login_failed / network_error.
+        response_obj = self._post_json("/auth/validate", body, skip_failure_hook=True)
         expected_nonce = str(body.get("nonce", "")).strip()
         self._apply_signed_response(
             response_obj,

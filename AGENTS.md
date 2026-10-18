@@ -208,7 +208,7 @@ if not (os.path.exists(LICENSE_PATH) and client.login_from_file(LICENSE_PATH)):
 
 ### Custom error handling
 
-Server error codes appear as `AuthForgeError` (a `ValueError` subclass) in the `exc` passed to `on_failure`: `exc.code` is the code (e.g. `invalid_key`, `revoked`, `hwid_mismatch`), `str(exc)` the message. Reasons are `login_failed`, `heartbeat_failed`, `network_error` (login only), or `offline_login_failed`. For `heartbeat_failed`, `exc` is always an `AuthForgeError`; use `exc.transient` to tolerate outages.
+Server error codes appear as `AuthForgeError` (a `ValueError` subclass) in the `exc` passed to `on_failure`: `exc.code` is the code (e.g. `invalid_key`, `revoked`, `hwid_mismatch`), `str(exc)` the message. Reasons are `login_failed`, `heartbeat_failed`, or `offline_login_failed`; network failures arrive once as `login_failed` or `heartbeat_failed` with `exc.code` `network_error` or `timeout`. For `heartbeat_failed`, `exc` is always an `AuthForgeError`; use `exc.transient` to tolerate outages.
 
 ```python
 import sys

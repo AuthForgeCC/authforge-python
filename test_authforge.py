@@ -663,6 +663,29 @@ class HeartbeatFailureTests(unittest.TestCase):
                 self.assertFalse(self.client.login("license-key"))
         exit_mock.assert_called_once_with(1)
 
+    def test_login_network_failure_is_reported_once(self) -> None:
+        for code, side_effect in (
+            ("network_error", urllib.error.URLError("connection refused")),
+            ("timeout", socket.timeout("timed out")),
+        ):
+            with self.subTest(code=code):
+                self._fresh_client()
+                with patch("authforge.urllib.request.urlopen", side_effect=side_effect) as urlopen:
+                    self.assertFalse(self.client.login("license-key"))
+                self.assertEqual(urlopen.call_count, 2)
+                self.assertEqual(len(self.failures), 1, self.failures)
+                reason, exc = self.failures[0]
+                self.assertEqual(reason, "login_failed")
+                self.assertIsInstance(exc, authforge.AuthForgeError)
+                self.assertEqual(exc.code, code)
+
+    def test_without_on_failure_login_network_failure_exits_once(self) -> None:
+        self.client.on_failure = None
+        with patch("authforge.os._exit") as exit_mock:
+            with patch("authforge.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+                self.assertFalse(self.client.login("license-key"))
+        exit_mock.assert_called_once_with(1)
+
     def test_is_transient_error_classification(self) -> None:
         definitive = {
             "revoked",
