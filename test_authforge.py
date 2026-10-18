@@ -686,6 +686,39 @@ class HeartbeatFailureTests(unittest.TestCase):
                 self.assertFalse(self.client.login("license-key"))
         exit_mock.assert_called_once_with(1)
 
+    def test_self_ban_network_failure_raises_without_on_failure(self) -> None:
+        for mode in ("session", "license"):
+            for code, side_effect in (
+                ("network_error", urllib.error.URLError("connection refused")),
+                ("timeout", socket.timeout("timed out")),
+            ):
+                with self.subTest(mode=mode, code=code):
+                    self._fresh_client()
+                    if mode == "license":
+                        self.client._session_token = None
+                    with patch("authforge.os._exit") as exit_mock:
+                        with patch("authforge.urllib.request.urlopen", side_effect=side_effect) as urlopen:
+                            with self.assertRaises(authforge.AuthForgeError) as ctx:
+                                self.client.self_ban()
+                    self.assertEqual(urlopen.call_count, 2)
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertEqual(self.failures, [])
+                    exit_mock.assert_not_called()
+
+    def test_without_on_failure_self_ban_network_failure_never_exits(self) -> None:
+        for mode in ("session", "license"):
+            with self.subTest(mode=mode):
+                self._fresh_client()
+                self.client.on_failure = None
+                if mode == "license":
+                    self.client._session_token = None
+                with patch("authforge.os._exit") as exit_mock:
+                    with patch("authforge.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+                        with self.assertRaises(authforge.AuthForgeError) as ctx:
+                            self.client.self_ban()
+                self.assertEqual(ctx.exception.code, "network_error")
+                exit_mock.assert_not_called()
+
     def test_is_transient_error_classification(self) -> None:
         definitive = {
             "revoked",

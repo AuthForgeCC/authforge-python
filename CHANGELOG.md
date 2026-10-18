@@ -9,6 +9,7 @@
 - HWIDs are now identical across all AuthForge SDKs for the same app id and machine, and different between apps on the same machine. Containers without a unique `/etc/machine-id` should pass `hwid_override`.
 - `hwid_override` behaves as before.
 - **`login()` fires `on_failure` once on a network failure.** When `/auth/validate` is still unreachable after the network retry, `login()` now calls `on_failure("login_failed", exc)` once, with `exc.code` `network_error` or `timeout`, and returns `False`. Previously it called `on_failure("network_error", exc)` and then `on_failure("login_failed", exc)`. Without a callback the process still ends with `os._exit(1)`, now on `login_failed`. Matches check-ins (1.4.0), the C++ SDK and the C# SDK's `Login()`. Callers that react to the `network_error` reason should check `exc.code` on `login_failed` instead.
+- **`self_ban()` reports a network failure once, by raising.** When `/auth/selfban` is still unreachable after the network retry, `self_ban()` raises `AuthForgeError` with `exc.code` `network_error` or `timeout` and never calls `on_failure` or `os._exit`. Previously it called `on_failure("network_error", exc)` (or, without a callback, `os._exit(1)`) and then raised. Server rejections already only raised. Matches `activate_offline()`. The SDK no longer passes a `network_error` reason to `on_failure` anywhere.
 
 ### Added
 

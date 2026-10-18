@@ -82,7 +82,7 @@ This activates once and then runs through the grace period (no network) until th
 | `heartbeat_mode` | `str \| None` | no | `None` | Deprecated shim: `"LOCAL"` maps to the default (grace period), `"SERVER"` maps to `online_heartbeat=True`. Emits a `DeprecationWarning` when provided (case-insensitive) |
 | `heartbeat_interval` | `int` | no | `900` | Seconds between background checks (minimum `10`); applies to grace period checks and online check-ins |
 | `api_base_url` | `str` | no | `https://auth.authforge.cc` | API base URL |
-| `on_failure` | `Callable[[str, Optional[Exception]], None] \| None` | no | `None` | Called on activation/check-in/network failure (not used by `validate_license`). If omitted, a transient background check failure prints a one-line warning to stderr and check-ins continue; any other failure exits via `os._exit(1)` |
+| `on_failure` | `Callable[[str, Optional[Exception]], None] \| None` | no | `None` | Called on activation/check-in/network failure (not used by `validate_license`, `activate_offline` or `self_ban`, which report failures without it). If omitted, a transient background check failure prints a one-line warning to stderr and check-ins continue; any other failure exits via `os._exit(1)` |
 | `request_timeout` | `int` | no | `15` | HTTP timeout (seconds) |
 | `ttl_seconds` | `int \| None` | no | `None` (server default: 86400) | The grace period duration: how long the app keeps running on the signed session without contacting AuthForge. Server clamps to `[3600, 604800]` (1h to 7d); preserved across check-in refreshes. |
 | `hwid_override` | `str \| None` | no | `None` | Optional custom HWID/subject string. When set to a non-empty value (for example `tg:123456789`), the SDK sends it instead of deriving the HWID from the OS machine id. |
@@ -107,6 +107,7 @@ The attribute `client.heartbeat_mode` still exists for back-compat and reflects 
 | `validate_license(license_key: str)` | `ValidateLicenseResult` | Same validate + signatures as login; no session persistence or background checks; **never** calls `on_failure` or `os._exit` |
 | `login_from_file(path_or_text: str)` | `bool` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts background checks. Failures -> `on_failure("offline_login_failed", exc)` + `False`; never `os._exit` |
 | `activate_offline(license_key, path=None)` | `bool` | Self-serve offline activation: one online call -> lifetime HWID-bound `.authforge` file, verified locally before an atomic write to `path`, then applied like `login_from_file`. Needs the App Secret. Returns `True`; raises `AuthForgeError` on any failure; never calls `on_failure` or `os._exit` |
+| `self_ban(*, license_key=None, session_token=None, revoke_license=True, blacklist_hwid=True, blacklist_ip=True)` | `dict` | `/auth/selfban`: blacklists HWID/IP, optionally revokes (session mode only). Raises `ValueError` on any failure, a network failure as `AuthForgeError` `network_error` / `timeout`; never calls `on_failure` or `os._exit` |
 | `verify_license_file(path_or_text, *, now=None)` | `VerifyLicenseFileResult` | Same offline checks without changing client state |
 | `get_offline_license()` | `dict \| None` | `jti`, `expires_at`, `hwid_policy`, … of the offline file in use; after `activate_offline()` also `replay` (`True` when the server returned a file this machine already had) |
 | `get_session_kind()` | `"online" \| "offline" \| None` | Kind of session the client holds; `None` when logged out |
@@ -208,7 +209,7 @@ if not (os.path.exists(LICENSE_PATH) and client.login_from_file(LICENSE_PATH)):
 
 ### Custom error handling
 
-Server error codes appear as `AuthForgeError` (a `ValueError` subclass) in the `exc` passed to `on_failure`: `exc.code` is the code (e.g. `invalid_key`, `revoked`, `hwid_mismatch`), `str(exc)` the message. Reasons are `login_failed`, `heartbeat_failed`, or `offline_login_failed`; network failures arrive once as `login_failed` or `heartbeat_failed` with `exc.code` `network_error` or `timeout`. For `heartbeat_failed`, `exc` is always an `AuthForgeError`; use `exc.transient` to tolerate outages.
+Server error codes appear as `AuthForgeError` (a `ValueError` subclass) in the `exc` passed to `on_failure`: `exc.code` is the code (e.g. `invalid_key`, `revoked`, `hwid_mismatch`), `str(exc)` the message. Reasons are `login_failed`, `heartbeat_failed`, or `offline_login_failed`; network failures arrive once as `login_failed` or `heartbeat_failed` with `exc.code` `network_error` or `timeout`. `activate_offline()` and `self_ban()` never call `on_failure`: they raise, a network failure as `AuthForgeError` with that same code. For `heartbeat_failed`, `exc` is always an `AuthForgeError`; use `exc.transient` to tolerate outages.
 
 ```python
 import sys

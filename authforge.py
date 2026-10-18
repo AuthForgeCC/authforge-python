@@ -942,9 +942,8 @@ class AuthForgeClient:
             "nonce": self._generate_nonce(),
         }
         try:
-            # skip_failure_hook: a network failure must raise here, never
-            # reach on_failure / os._exit.
-            response_obj = self._post_json("/auth/offline/activate", body, skip_failure_hook=True)
+            # A network failure must raise here, never reach on_failure / os._exit.
+            response_obj = self._post_json("/auth/offline/activate", body)
         except AuthForgeError:
             raise
         except Exception as exc:
@@ -1084,7 +1083,7 @@ class AuthForgeClient:
             }
             if self.ttl_seconds is not None:
                 body["ttlSeconds"] = self.ttl_seconds
-            response_obj = self._post_json("/auth/validate", body, skip_failure_hook=True)
+            response_obj = self._post_json("/auth/validate", body)
             expected_nonce = str(body.get("nonce", "")).strip()
             parsed = self._parse_validate_success(response_obj, expected_nonce)
             result: ValidateLicenseSuccess = {
@@ -1143,6 +1142,8 @@ class AuthForgeClient:
 
         resolved_session = resolved_session or current_session
 
+        # Every failure raises, a network failure as AuthForgeError
+        # network_error / timeout; self_ban never calls on_failure / os._exit.
         if resolved_session:
             body: Dict[str, Any] = {
                 "appId": self.app_id,
@@ -1275,7 +1276,7 @@ class AuthForgeClient:
             "hwid": hwid,
         }
         # Network failures surface once, as heartbeat_failed / network_error.
-        response_obj = self._post_json("/auth/heartbeat", body, skip_failure_hook=True)
+        response_obj = self._post_json("/auth/heartbeat", body)
         if not self._is_success_status(response_obj.get("status")):
             raise self._heartbeat_verdict(response_obj)
         expected_nonce = str(body.get("nonce", "")).strip()
@@ -1335,7 +1336,7 @@ class AuthForgeClient:
         if self.ttl_seconds is not None:
             body["ttlSeconds"] = self.ttl_seconds
         # Network failures surface once, as login_failed / network_error.
-        response_obj = self._post_json("/auth/validate", body, skip_failure_hook=True)
+        response_obj = self._post_json("/auth/validate", body)
         expected_nonce = str(body.get("nonce", "")).strip()
         self._apply_signed_response(
             response_obj,
@@ -1439,9 +1440,7 @@ class AuthForgeClient:
             self._license_variables = parsed["license_variables"]
             self._authenticated = True
 
-    def _post_json(
-        self, path: str, data: Dict[str, Any], *, skip_failure_hook: bool = False
-    ) -> Dict[str, Any]:
+    def _post_json(self, path: str, data: Dict[str, Any]) -> Dict[str, Any]:
         url = f"{self.api_base_url}{path}"
         body = dict(data)
         rate_attempt = 0
@@ -1481,8 +1480,6 @@ class AuthForgeClient:
                         network_attempt += 1
                         time.sleep(NETWORK_RETRY_DELAY)
                         continue
-                    if not skip_failure_hook:
-                        self._fail("network_error", exc)
                     reason = getattr(exc, "reason", exc)
                     code = "timeout" if isinstance(reason, (socket.timeout, TimeoutError)) else "network_error"
                     raise AuthForgeError(code, f"url_error: {exc}") from exc
