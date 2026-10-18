@@ -26,6 +26,21 @@ import authforge
 from authforge import AuthForgeClient, format_activation_request, parse_license_file, verify_license_file
 
 
+def _patch_sdk_sleep(test: unittest.TestCase) -> MagicMock:
+    """Mock `time.sleep` as the SDK sees it, and nothing else.
+
+    Patching `authforge.time.sleep` would replace `sleep` on the shared `time`
+    module, so subprocess's own waits (the HWID machine-id lookup) would land
+    in the mock and make call-count assertions flaky.
+    """
+    sdk_time = MagicMock(wraps=time)
+    sdk_time.sleep = MagicMock()
+    patcher = patch.object(authforge, "time", sdk_time)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return sdk_time.sleep
+
+
 def _load_test_vectors() -> dict:
     path = Path(__file__).resolve().parent / "test_vectors.json"
     with path.open(encoding="utf-8") as f:
@@ -371,9 +386,7 @@ class HeartbeatFailureTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.vectors = _load_test_vectors()
-        sleep_patch = patch("authforge.time.sleep")
-        self.sleep = sleep_patch.start()
-        self.addCleanup(sleep_patch.stop)
+        self.sleep = _patch_sdk_sleep(self)
         self._fresh_client()
 
     def _fresh_client(self) -> None:
@@ -1208,9 +1221,7 @@ class SelfServeActivationTests(unittest.TestCase):
 
     def setUp(self) -> None:
         # rate_limited retries sleep 2s + 5s in production; make them instant.
-        sleep_patch = patch("authforge.time.sleep")
-        self.sleep = sleep_patch.start()
-        self.addCleanup(sleep_patch.stop)
+        self.sleep = _patch_sdk_sleep(self)
         exit_patch = patch("authforge.os._exit", side_effect=AssertionError("os._exit must never be called"))
         self.exit = exit_patch.start()
         self.addCleanup(exit_patch.stop)
