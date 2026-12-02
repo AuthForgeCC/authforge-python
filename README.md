@@ -24,6 +24,7 @@ Everything in this list ships in `authforge.py` today:
 - **Offline license files (`.authforge`)**: `login_from_file()` / `verify_license_file()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `activate_offline()` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, then runs offline from that file.
 - **Nonce anti-replay**: a fresh 128-bit nonce is sent on every request and the echoed nonce in the signed payload is checked before the response is accepted.
+- **Response binding**: a signed `/auth/validate` response is accepted only if it names the HWID and license key this client sent, so a response issued for another device or license cannot be passed off through a proxy.
 - **HWID v2**: per-app device id derived from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), identical across all AuthForge SDKs for the same app and machine.
 - **`hwid_override`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `hwid_count` / `max_hwid_slots` are surfaced on the result. A shared (unlimited-seat) key skips per-device binding.
@@ -126,7 +127,7 @@ first (primary) entry.
 
 **Grace period (default).** After a successful activation, the SDK re-verifies the cached signed session payload and checks the expiry timestamp locally at each `heartbeat_interval`: no network calls. When the session TTL expires, it triggers failure with `session_expired`. The grace period is **session continuation within the session TTL** (default 24h, server clamps 1h to 7d) after one successful online activation. It is not persistent offline licensing, and a mid-session revocation is not picked up until the next online validate or check-in.
 
-**Online check-ins (opt-in, `online_heartbeat=True`).** The SDK calls `/auth/heartbeat` every `heartbeat_interval` seconds with a fresh nonce, verifies signature + nonce, and triggers failure on invalid session state. Use this when you need fast revocation propagation or concurrent-use detection. A definitive rejection (`revoked`, `hwid_mismatch`, `blocked`, ...) clears the stored session immediately; every other failure (network, `rate_limited`, `system_error`, `no_credits`, unrecognized responses, ...) is transient and keeps it until the session TTL runs out. See [Background check failures](#background-check-failures).
+**Online check-ins (opt-in, `online_heartbeat=True`).** The SDK calls `/auth/heartbeat` every `heartbeat_interval` seconds with a fresh nonce, verifies signature + nonce, and triggers failure on invalid session state. Use this when you need fast revocation propagation or concurrent-use detection. A definitive rejection (`revoked`, `hwid_mismatch`, `blocked`, ...) clears the stored session immediately; every other failure (network, `rate_limited`, `system_error`, `no_credits`, unrecognized responses, ...) is transient and keeps it until the session TTL runs out. See [Background check failures](#background-check-failures). App and license variables arrive with `login()` only; check-in responses do not carry them, and the SDK keeps the values from login for the rest of the session.
 
 Tune `ttl_seconds` to set the grace period duration (server default 24h, clamped to 1h to 7d).
 
@@ -280,15 +281,17 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | `write_activation_request(path, **kwargs)` | `None` | Writes that file as UTF-8 |
 | `logout()` | `None` | Stops background checks and clears all session/auth state |
 | `is_authenticated()` | `bool` | True when an active authenticated session exists |
-| `get_session_data()` | `dict \| None` | Full decoded payload map |
-| `get_app_variables()` | `dict \| None` | App-scoped variables map |
-| `get_license_variables()` | `dict \| None` | License-scoped variables map |
+| `get_session_data()` | `dict \| None` | Decoded payload of the latest signed response. After an online check-in that is the check-in payload, which has no `appVariables`, `licenseVariables`, `hwid` or `licenseKey`: read variables with the two getters below |
+| `get_app_variables()` | `dict \| None` | App-scoped variables map, as received at login; kept across online check-ins |
+| `get_license_variables()` | `dict \| None` | License-scoped variables map, as received at login; kept across online check-ins |
 
 ## Failure Handling
 
 If authentication fails (activation rejected, check-in fails, signature mismatch, grace period expired, etc.), the SDK calls your `on_failure` callback if one is provided. Without a callback, a transient background check failure (network outage, `rate_limited`, `system_error`, ...) writes a one-line warning to stderr and check-ins continue; every other failure (a rejected `login()`, a definitive check-in answer, the grace period running out) **calls `os._exit(1)` to terminate the process**, so your app cannot keep running without a valid license. `os._exit` skips all cleanup, so set `on_failure` if your app has anything to save.
 
 **`validate_license()`** does not trigger `on_failure` or `os._exit`: check `result["valid"]` and `result["code"]`.
+
+**Response for another device or license.** `login()` and `validate_license()` require the signed response to name the HWID (or `hwid_override`) and license key they sent. One that names a different device or key, for example a response relayed through a proxy from someone else's license, fails the same way as a bad signature: `login()` calls `on_failure("login_failed", exc)` with an `AuthForgeError` whose `exc.code` is `signature_mismatch`, and `validate_license()` returns `code` `signature_mismatch`. The message is `signature_mismatch: signed response is for a different device or license`.
 
 Recognized server errors (`KNOWN_SERVER_ERRORS`):
 `invalid_app`, `invalid_key`, `expired`, `revoked`, `hwid_mismatch`, `no_credits`, `app_burn_cap_reached`, `blocked`, `rate_limited`, `replay_detected`, `app_disabled`, `session_expired`, `revoke_requires_session`, `bad_request`, `malformed_request`, `demo_quota_exceeded`, `system_error`, and from `activate_offline()`: `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, plus the SDK code `offline_file_rejected`. Codes added to the server later are passed through unchanged.
@@ -392,11 +395,13 @@ client.self_ban(
 
 ## How It Works
 
-1. **Activate**: `login()` uses `hwid_override` if provided; otherwise it derives the HWID from the OS machine id (see [Hardware ID](#hardware-id)). It then generates a random nonce and sends everything to the AuthForge API. The server validates the license key, binds the HWID, deducts a credit, and returns a signed payload with a TTL. The SDK verifies the Ed25519 signature and nonce to prevent replay attacks.
+1. **Activate**: `login()` uses `hwid_override` if provided; otherwise it derives the HWID from the OS machine id (see [Hardware ID](#hardware-id)). It then generates a random nonce and sends everything to the AuthForge API. The server validates the license key, binds the HWID, deducts a credit, and returns a signed payload with a TTL. The SDK verifies the Ed25519 signature and nonce to prevent replay attacks, and checks that the payload names the HWID and license key it sent so a response issued for another device or license is rejected.
 
 2. **Background checks**: a daemon thread wakes at the configured interval. By default it enforces the grace period: it re-verifies the stored signature and checks expiry without network calls. With `online_heartbeat=True`, it instead sends `/auth/heartbeat` with a fresh nonce and verifies the response.
 
 3. **Crypto**: both `/validate` and `/heartbeat` responses are signed by AuthForge with your app's Ed25519 private key. The SDK verifies every signed `payload` using your configured `public_key` and rejects tampered responses.
+
+4. **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-python/<version>` (for example `authforge-python/2.0.1`), so AuthForge can see which SDK versions are in use. It contains nothing but the SDK name and version.
 
 ## Hardware ID
 

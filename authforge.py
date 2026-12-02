@@ -88,13 +88,18 @@ _ACTIVATION_REQUEST_VERSION = 1
 _ACTIVATION_REQUEST_TYP = "authforge-activation-request"
 _BEGIN_ACTIVATION_REQUEST = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----"
 _END_ACTIVATION_REQUEST = "-----END AUTHFORGE ACTIVATION REQUEST-----"
-_SDK_TAG = "python/2.0.0"
+_SDK_TAG = "python/2.0.1"
 _ARMOR_LINE_WIDTH = 64
 _MAX_REQUEST_HWID = 256
 _MAX_REQUEST_MACHINE_NAME = 128
 _MAX_REQUEST_OS = 64
 _MAX_REQUEST_SDK = 64
 _MAX_REQUEST_LICENSE_KEY = 64
+
+# Sent on every API request so AuthForge can tell which SDK builds are in use.
+# Built from _SDK_TAG so the code states the version in one place only.
+_SDK_HEADER_NAME = "X-AuthForge-SDK"
+_SDK_HEADER_VALUE = f"authforge-{_SDK_TAG}"
 
 
 class OfflineLicense(TypedDict):
@@ -1085,7 +1090,12 @@ class AuthForgeClient:
                 body["ttlSeconds"] = self.ttl_seconds
             response_obj = self._post_json("/auth/validate", body)
             expected_nonce = str(body.get("nonce", "")).strip()
-            parsed = self._parse_validate_success(response_obj, expected_nonce)
+            parsed = self._parse_validate_success(
+                response_obj,
+                expected_nonce,
+                expected_hwid=body["hwid"],
+                expected_license_key=body["licenseKey"],
+            )
             result: ValidateLicenseSuccess = {
                 "valid": True,
                 "session_token": parsed["session_token"],
@@ -1107,7 +1117,12 @@ class AuthForgeClient:
                 result["license_label"] = parsed["license_label"]
             return result
         except Exception as exc:
-            return {"valid": False, "code": str(exc), "error": str(exc)}
+            code = str(exc)
+            # A response bound to another device or license carries a message;
+            # callers matching on the code must still see signature_mismatch.
+            if isinstance(exc, AuthForgeError) and exc.code == "signature_mismatch":
+                code = exc.code
+            return {"valid": False, "code": code, "error": str(exc)}
 
     def self_ban(
         self,
@@ -1343,10 +1358,15 @@ class AuthForgeClient:
             expected_nonce=expected_nonce,
             license_key=license_key,
             context="validate",
+            expected_hwid=body["hwid"],
         )
 
     def _parse_validate_success(
-        self, response_obj: Dict[str, Any], expected_nonce: str
+        self,
+        response_obj: Dict[str, Any],
+        expected_nonce: str,
+        expected_hwid: Optional[str] = None,
+        expected_license_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         status = response_obj.get("status")
         if not self._is_success_status(status):
@@ -1361,6 +1381,7 @@ class AuthForgeClient:
             raise ValueError("nonce_mismatch")
 
         self._verify_signature(raw_payload_b64, signature)
+        self._check_response_binding(payload_json, expected_hwid, expected_license_key)
 
         session_token = str(payload_json.get("sessionToken", "")).strip()
         if not session_token:
@@ -1411,6 +1432,25 @@ class AuthForgeClient:
             out["license_label"] = ll
         return out
 
+    def _check_response_binding(
+        self,
+        payload_json: Dict[str, Any],
+        expected_hwid: Optional[str],
+        expected_license_key: Optional[str],
+    ) -> None:
+        # A valid signature and nonce prove AuthForge answered this request,
+        # not that it answered for this device and key: a proxy can rewrite
+        # both before forwarding. /auth/validate echoes them in the signed
+        # payload, so compare. Payloads without the fields (older servers,
+        # check-ins) are accepted as before.
+        for field, sent in (("hwid", expected_hwid), ("licenseKey", expected_license_key)):
+            received = payload_json.get(field)
+            if sent is not None and isinstance(received, str) and received != sent:
+                raise AuthForgeError(
+                    "signature_mismatch",
+                    "signature_mismatch: signed response is for a different device or license",
+                )
+
     def _apply_signed_response(
         self,
         response_obj: Dict[str, Any],
@@ -1418,14 +1458,22 @@ class AuthForgeClient:
         license_key: Optional[str],
         context: str,
         generation: Optional[int] = None,
+        expected_hwid: Optional[str] = None,
     ) -> None:
-        parsed = self._parse_validate_success(response_obj, expected_nonce)
+        parsed = self._parse_validate_success(
+            response_obj,
+            expected_nonce,
+            expected_hwid=expected_hwid,
+            expected_license_key=license_key,
+        )
         _ = context
+        payload_json = parsed["session_data"]
 
         with self._lock:
             if generation is not None and generation != self._session_generation:
                 return
-            if license_key is not None:
+            is_login = license_key is not None
+            if is_login:
                 self._session_generation += 1
                 self._license_key = license_key
             self._session_token = parsed["session_token"]
@@ -1435,9 +1483,13 @@ class AuthForgeClient:
             self._raw_payload_b64 = parsed["raw_payload_b64"]
             self._signature = parsed["signature"]
             self._key_id = parsed["key_id"]
-            self._session_data = dict(parsed["session_data"])
-            self._app_variables = parsed["app_variables"]
-            self._license_variables = parsed["license_variables"]
+            self._session_data = dict(payload_json)
+            # A check-in payload carries no variables: keep the ones login
+            # stored. A login always replaces them, also with "none".
+            if is_login or "appVariables" in payload_json:
+                self._app_variables = parsed["app_variables"]
+            if is_login or "licenseVariables" in payload_json:
+                self._license_variables = parsed["license_variables"]
             self._authenticated = True
 
     def _post_json(self, path: str, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1454,7 +1506,10 @@ class AuthForgeClient:
                 request = urllib.request.Request(
                     url=url,
                     data=payload_bytes,
-                    headers={"Content-Type": "application/json"},
+                    headers={
+                        "Content-Type": "application/json",
+                        _SDK_HEADER_NAME: _SDK_HEADER_VALUE,
+                    },
                     method="POST",
                 )
                 try:

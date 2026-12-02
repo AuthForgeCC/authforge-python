@@ -15,12 +15,15 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import warnings
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import authforge
 from authforge import AuthForgeClient, format_activation_request, parse_license_file, verify_license_file
@@ -1629,6 +1632,305 @@ class HwidV2Tests(unittest.TestCase):
         second = self._make_client().get_hwid()
         self.assertEqual(first, second)
         self.assertEqual(first, authforge.hwid_from_machine_id("test-app", machine_id))
+
+
+_OMIT = object()
+
+
+class _FakeAuthServer:
+    """In-process stand-in for the AuthForge API, used as the urlopen side effect.
+
+    Signs the two success payload shapes the real server sends:
+    /auth/validate echoes the request's ``hwid`` and ``licenseKey`` and carries
+    the variables when there are any; /auth/heartbeat carries none of the four.
+    """
+
+    def __init__(self) -> None:
+        self._key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+        self.public_key = base64.b64encode(
+            self._key.public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+        ).decode("ascii")
+        self.requests: list = []
+        self.app_variables: dict = {"tier": "pro"}
+        self.license_variables: dict = {"plan": "gold"}
+        # Applied on top of the payload before signing; _OMIT drops a field.
+        self.validate_overrides: dict = {}
+        self.heartbeat_overrides: dict = {}
+        self._issued = 0
+
+    def paths(self) -> list:
+        return [urllib.parse.urlsplit(r.full_url).path for r in self.requests]
+
+    def __call__(self, request, *_args, **_kwargs):
+        self.requests.append(request)
+        body = json.loads(request.data.decode("utf-8"))
+        path = urllib.parse.urlsplit(request.full_url).path
+        if path == "/auth/validate":
+            payload = self._session_fields(body)
+            payload["requestId"] = f"req-{self._issued}"
+            payload["hwid"] = body["hwid"]
+            payload["licenseKey"] = body["licenseKey"]
+            if self.app_variables:
+                payload["appVariables"] = self.app_variables
+            if self.license_variables:
+                payload["licenseVariables"] = self.license_variables
+            return self._signed(payload, self.validate_overrides)
+        if path == "/auth/heartbeat":
+            return self._signed(self._session_fields(body), self.heartbeat_overrides)
+        if path == "/auth/selfban":
+            return _urlopen_ok({"status": "ok"})
+        return _urlopen_ok({"status": "failed", "error": "offline_activation_disabled"})
+
+    def _session_fields(self, body: dict) -> dict:
+        self._issued += 1
+        expires = int(time.time()) + 3600
+        token_body = base64.urlsafe_b64encode(
+            json.dumps({"appId": body["appId"], "exp": expires, "n": self._issued}).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        return {
+            "sessionToken": f"{token_body}.sig",
+            "timestamp": "2026-12-01T00:00:00.000Z",
+            "expiresIn": expires,
+            "licenseExpiresAt": None,
+            "maxHwidSlots": 1,
+            "hwidCount": 1,
+            "nonce": body["nonce"],
+        }
+
+    def _signed(self, payload: dict, overrides: dict) -> MagicMock:
+        payload.update(overrides)
+        payload = {k: v for k, v in payload.items() if v is not _OMIT}
+        payload_b64 = base64.b64encode(
+            json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        signature = base64.b64encode(self._key.sign(payload_b64.encode("utf-8"))).decode("ascii")
+        return _urlopen_ok(
+            {"status": "success", "payload": payload_b64, "signature": signature, "keyId": "k1"}
+        )
+
+
+class _FakeServerTestCase(unittest.TestCase):
+    LICENSE_KEY = "AF-TEST-0001"
+
+    def setUp(self) -> None:
+        self.server = _FakeAuthServer()
+        self.failures: list = []
+        for patcher in (
+            patch("authforge.urllib.request.urlopen", side_effect=self.server),
+            patch("authforge.os._exit", side_effect=AssertionError("os._exit must never be called")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _make_client(self, **overrides) -> AuthForgeClient:
+        kwargs = dict(
+            app_id="app-id",
+            app_secret="app-secret",
+            public_key=self.server.public_key,
+            heartbeat_interval=86400,
+            api_base_url="https://auth.test",
+            on_failure=lambda reason, exc: self.failures.append((reason, exc)),
+        )
+        kwargs.update(overrides)
+        client = AuthForgeClient(**kwargs)
+        # Stops the background thread a successful login() starts.
+        self.addCleanup(client.logout)
+        return client
+
+
+class VariablesAcrossCheckInTests(_FakeServerTestCase):
+    """Variables come with login only; an online check-in must not wipe them."""
+
+    def test_online_check_in_keeps_variables_from_login(self) -> None:
+        client = self._make_client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(client.get_app_variables(), {"tier": "pro"})
+        self.assertEqual(client.get_license_variables(), {"plan": "gold"})
+        login_token = client._session_token
+
+        for _ in range(2):
+            self.assertTrue(client._heartbeat_tick())
+
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat", "/auth/heartbeat"])
+        self.assertEqual(self.failures, [])
+        self.assertTrue(client.is_authenticated())
+        # The check-in was applied (new session token), the variables survived.
+        self.assertNotEqual(client._session_token, login_token)
+        self.assertEqual(client.get_app_variables(), {"tier": "pro"})
+        self.assertEqual(client.get_license_variables(), {"plan": "gold"})
+
+    def test_check_in_that_carries_variables_replaces_them(self) -> None:
+        client = self._make_client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.server.heartbeat_overrides = {"licenseVariables": {"plan": "silver"}}
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(client.get_license_variables(), {"plan": "silver"})
+        self.assertEqual(client.get_app_variables(), {"tier": "pro"})
+
+    def test_fresh_login_without_variables_clears_them(self) -> None:
+        client = self._make_client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(client.get_license_variables(), {"plan": "gold"})
+        self.server.app_variables = {}
+        self.server.license_variables = {}
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertIsNone(client.get_app_variables())
+        self.assertIsNone(client.get_license_variables())
+        self.assertEqual(self.failures, [])
+
+
+class ResponseBindingTests(_FakeServerTestCase):
+    """A signed /auth/validate response must be for the HWID and license key
+    this client sent, so one license cannot be relayed to other machines."""
+
+    MESSAGE = "signature_mismatch: signed response is for a different device or license"
+
+    def _assert_login_rejected(self, client: AuthForgeClient) -> None:
+        self.assertFalse(client.login(self.LICENSE_KEY))
+        self.assertEqual(len(self.failures), 1, self.failures)
+        reason, exc = self.failures[0]
+        self.assertEqual(reason, "login_failed")
+        self.assertIsInstance(exc, authforge.AuthForgeError)
+        self.assertEqual(exc.code, "signature_mismatch")
+        self.assertTrue(exc.fatal)
+        self.assertEqual(str(exc), self.MESSAGE)
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client.get_session_data())
+        self.assertIsNone(client.get_license_variables())
+        self.assertFalse(client._heartbeat_started)
+
+    def _assert_validate_license_rejected(self, client: AuthForgeClient) -> None:
+        result = client.validate_license(self.LICENSE_KEY)
+        self.assertEqual(
+            result, {"valid": False, "code": "signature_mismatch", "error": self.MESSAGE}
+        )
+
+    def test_response_for_another_hwid_is_rejected(self) -> None:
+        self.server.validate_overrides = {"hwid": "someone-elses-hwid"}
+        client = self._make_client()
+        self._assert_login_rejected(client)
+        self._assert_validate_license_rejected(client)
+
+    def test_response_for_another_license_key_is_rejected(self) -> None:
+        self.server.validate_overrides = {"licenseKey": "AF-SOMEONE-ELSES"}
+        client = self._make_client()
+        self._assert_login_rejected(client)
+        self._assert_validate_license_rejected(client)
+
+    def test_comparison_is_exact(self) -> None:
+        for field, value in (
+            ("licenseKey", self.LICENSE_KEY.lower()),
+            ("licenseKey", self.LICENSE_KEY + " "),
+            ("hwid", "DEVICE-1"),
+            ("hwid", ""),
+        ):
+            with self.subTest(field=field, value=value):
+                self.failures.clear()
+                self.server.validate_overrides = {field: value}
+                self._assert_login_rejected(self._make_client(hwid_override="device-1"))
+
+    def test_hwid_override_is_the_hwid_compared(self) -> None:
+        client = self._make_client(hwid_override="  tg:42  ")
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(client.get_session_data()["hwid"], "tg:42")
+        self.assertEqual(self.failures, [])
+
+        # The machine's own HWID is not what an overriding client sent.
+        self.server.validate_overrides = {"hwid": self._make_client().get_hwid()}
+        self._assert_login_rejected(self._make_client(hwid_override="tg:42"))
+
+    def test_matching_response_is_accepted(self) -> None:
+        client = self._make_client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        data = client.get_session_data()
+        self.assertEqual(data["hwid"], client.get_hwid())
+        self.assertEqual(data["licenseKey"], self.LICENSE_KEY)
+        self.assertTrue(client.validate_license(self.LICENSE_KEY)["valid"])
+        self.assertEqual(self.failures, [])
+
+    def test_payload_without_the_fields_is_accepted(self) -> None:
+        for label, overrides in (
+            ("absent", {"hwid": _OMIT, "licenseKey": _OMIT}),
+            ("null", {"hwid": None, "licenseKey": None}),
+            ("not strings", {"hwid": 7, "licenseKey": ["AF-SOMEONE-ELSES"]}),
+        ):
+            with self.subTest(fields=label):
+                self.server.validate_overrides = overrides
+                client = self._make_client()
+                self.assertTrue(client.login(self.LICENSE_KEY))
+                self.assertTrue(client.is_authenticated())
+                self.assertTrue(client.validate_license(self.LICENSE_KEY)["valid"])
+                self.assertEqual(self.failures, [])
+
+    def test_check_in_payload_is_not_bound(self) -> None:
+        client = self._make_client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertTrue(client._heartbeat_tick())
+        self.assertNotIn("hwid", client.get_session_data())
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(self.failures, [])
+
+
+class SdkIdentificationTests(_FakeServerTestCase):
+    """Every API request carries ``X-AuthForge-SDK: authforge-python/<version>``,
+    with the version from the package metadata."""
+
+    HEADER = "x-authforge-sdk"
+
+    def setUp(self) -> None:
+        super().setUp()
+        text = (Path(__file__).resolve().parent / "pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r'(?m)^version = "([^"]+)"', text)
+        self.assertIsNotNone(match)
+        self.expected = f"authforge-python/{match.group(1)}"
+
+    def _sdk_header(self, request) -> str:
+        # urllib normalizes header names, so look the name up case-insensitively.
+        headers = {name.lower(): value for name, value in request.header_items()}
+        return headers.get(self.HEADER)
+
+    def test_every_request_sends_the_sdk_header(self) -> None:
+        client = self._make_client(online_heartbeat=True)
+        self.assertTrue(client.validate_license(self.LICENSE_KEY)["valid"])
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertTrue(client._heartbeat_tick())
+        client.self_ban()
+        client.logout()
+        client.self_ban(license_key=self.LICENSE_KEY)
+        with self.assertRaises(authforge.AuthForgeError):
+            client.activate_offline(self.LICENSE_KEY)
+
+        self.assertEqual(
+            self.server.paths(),
+            [
+                "/auth/validate",
+                "/auth/validate",
+                "/auth/heartbeat",
+                "/auth/selfban",
+                "/auth/selfban",
+                "/auth/offline/activate",
+            ],
+        )
+        for request in self.server.requests:
+            with self.subTest(url=request.full_url):
+                self.assertEqual(self._sdk_header(request), self.expected)
+
+    def test_retried_requests_send_the_sdk_header(self) -> None:
+        _patch_sdk_sleep(self)
+        requests: list = []
+
+        def rate_limited(request, *_args, **_kwargs):
+            requests.append(request)
+            raise _http_error(429, b'{"status":"failed","error":"rate_limited"}')
+
+        client = self._make_client()
+        with patch("authforge.urllib.request.urlopen", side_effect=rate_limited):
+            self.assertFalse(client.validate_license(self.LICENSE_KEY)["valid"])
+        self.assertEqual(len(requests), 3)
+        for request in requests:
+            self.assertEqual(self._sdk_header(request), self.expected)
 
 
 if __name__ == "__main__":

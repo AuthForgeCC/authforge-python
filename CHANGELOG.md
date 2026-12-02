@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.1
+
+### Fixes
+
+- **App and license variables no longer disappear after the first online check-in.** With `online_heartbeat=True`, `get_app_variables()` and `get_license_variables()` returned `None` from the first successful check-in on (15 minutes after login by default). Check-in responses do not carry variables, and the SDK stored that as "no variables". Apps that gate features or tiers on variables dropped paying users to the default tier mid-session, or raised when reading a key without a `None` check. The values from `login()` are now kept for the rest of the session. A new `login()` still replaces them, also with `None` when the license and app have none. Apps on the default grace period were not affected. `get_session_data()` is unchanged: it holds the latest signed payload, which after a check-in has no variables.
+- **A signed login response must be for this device and license key.** `login()` and `validate_license()` now check that the `hwid` and `licenseKey` inside the signed `/auth/validate` response are exactly the values the SDK sent (the `hwid_override` value when one is set). Before, only the signature and the nonce were checked, so a proxy between the app and AuthForge could substitute the key and HWID of one purchased license and unlock the app on any number of machines. A response for another device or key now fails like a bad signature: `login()` calls `on_failure("login_failed", exc)` with `exc.code` `signature_mismatch` (fatal) and the message `signature_mismatch: signed response is for a different device or license`; `validate_license()` returns `code` `signature_mismatch`. Responses without the two fields are accepted as before. Apps that talk to AuthForge directly need no change.
+
+### Added
+
+- Every request to the AuthForge API sends the header `X-AuthForge-SDK: authforge-python/<version>`, so AuthForge can see which SDK versions are in use. It contains only the SDK name and version.
+
 ## 2.0.0
 
 ### Breaking
