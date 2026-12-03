@@ -7,8 +7,8 @@ Uses `cryptography` for Ed25519 verification. Works on Python 3.9+.
 ## How licensing works
 
 1. **Activate online.** `login()` calls `POST /auth/validate`. The server checks revocation, expiry, HWID binding, and credits, then returns an Ed25519-signed session with a TTL.
-2. **Run through the grace period.** By default the app keeps running on the signed session with no further network calls. A background check re-verifies the signature locally and fails when the session TTL expires. The grace period equals the session TTL: default 24h, and the server clamps requested values to 1h to 7d.
-3. **Optionally enable online check-ins.** With `online_heartbeat=True`, the SDK also calls `POST /auth/heartbeat` every `heartbeat_interval` seconds for fast revocation and concurrent-use detection.
+2. **Keep the session while the app runs.** By default the app runs on the signed session without contacting AuthForge; a background check re-verifies the signature locally. Near the end of the session the SDK refreshes it with one check-in, and a session that has already run out (the machine slept, or was offline) is renewed with `POST /auth/renew`, so a process that runs for days keeps its license (`auto_renew`, on by default; see [Session renewal](#session-renewal)). The session TTL defaults to 24h; the server clamps requested values to 1h to 7d.
+3. **Optionally enable online check-ins.** With `online_heartbeat=True`, the SDK also calls `POST /auth/heartbeat` every `heartbeat_interval` seconds, so a revocation, an expiry or a device reset is picked up within one interval. Check-ins do not detect two copies of the app running on one device ID.
 
 Separately, for machines that can **never** reach the internet, an operator can mint a signed **offline license file (`.authforge`)** in the AuthForge dashboard or Developer API. The SDK verifies it locally with your app public key: see [Offline license files](#offline-license-files-authforge). If the machine can go online **once**, the end user can get that file themselves with `activate_offline()`: see [Self-serve offline activation](#self-serve-offline-activation).
 
@@ -17,21 +17,24 @@ Separately, for machines that can **never** reach the internet, an operator can 
 Everything in this list ships in `authforge.py` today:
 
 - **License validation** via `POST /auth/validate`, returning a signed session payload.
-- **Ed25519 signature verification** on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected.
+- **Ed25519 signature verification** on every `/auth/validate`, `/auth/heartbeat` and `/auth/renew` response; tampered or unsigned responses are rejected.
 - **Key rotation**: `public_key` accepts a single key, a list of keys, or a comma-separated string. The SDK trusts a signature that matches **any** key in the list, so you can roll the server-side signing key without breaking deployed clients.
-- **Grace period by default**: after one successful activation, the app runs on the signed session (no network) until the TTL expires.
-- **Online check-ins** (opt-in): periodic `/auth/heartbeat` calls for fast revocation and concurrent-use detection.
+- **Grace period by default**: after one successful activation, the app runs on the signed session without network calls.
+- **Session renewal** (`auto_renew`, on by default): one check-in refreshes the session near its end, and `POST /auth/renew` renews one that has run out, so long-running processes keep their license.
+- **Online check-ins** (opt-in): periodic `/auth/heartbeat` calls that pick up a revocation, an expiry or a device reset within one interval.
 - **Offline license files (`.authforge`)**: `login_from_file()` / `verify_license_file()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `activate_offline()` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, then runs offline from that file.
-- **Nonce anti-replay**: a fresh 128-bit nonce is sent on every request and the echoed nonce in the signed payload is checked before the response is accepted.
-- **Response binding**: a signed `/auth/validate` response is accepted only if it names the HWID and license key this client sent, so a response issued for another device or license cannot be passed off through a proxy.
-- **HWID v2**: per-app device id derived from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), identical across all AuthForge SDKs for the same app and machine.
+- **Nonce anti-replay**: a fresh 128-bit nonce is sent with every HTTP attempt, retries included, and the echoed nonce in the signed payload is checked against the attempt that produced the response.
+- **Response binding**: a signed `/auth/validate` or `/auth/renew` response is accepted only if it names the HWID and license key this client sent, and a check-in response that names them must name this session's, so a response issued for another device or license cannot be passed off through a proxy.
+- **HWID v2**: per-app device id derived from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), identical across all AuthForge SDKs for the same app and machine. `get_hwid_source()` tells whether the machine id, an override or the legacy fallback is in use.
 - **`hwid_override`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `hwid_count` / `max_hwid_slots` are surfaced on the result. A shared (unlimited-seat) key skips per-device binding.
-- **Self-ban** (`self_ban()`) for anti-tamper response, both pre-session and post-session.
-- **Grace period duration** control via `ttl_seconds`, with server-side clamping to `[3600, 604800]`.
+- **No process exit by default**: a failed `login()` returns `False` and `get_last_failure()` says why; `exit_on_failure=True` restores the 2.0.1 behaviour of ending the process.
+- **Self-ban** (`self_ban()`) for anti-tamper response, both pre-session and post-session. The IP address is blacklisted only when you ask for it.
+- **Session TTL** control via `ttl_seconds`, with server-side clamping to `[3600, 604800]`.
 - **App variables / license variables** for feature flags and tiered licensing.
-- **Automatic retries** for rate-limited and transient network failures, with a fresh nonce per retry.
+- **Automatic retries**: a rate-limited request is retried after 2s and 5s, and a request that got no response at all is sent once more; each attempt carries a fresh nonce.
+- **HTTPS only**: an `http://` `api_base_url` is refused unless the host is `127.0.0.1`, `::1` or `localhost`.
 
 ## Installation
 
@@ -48,6 +51,8 @@ pip install authforge-sdk
 After **`pip install authforge-sdk`** (or vendoring `authforge.py`), use:
 
 ```python
+import sys
+
 from authforge import AuthForgeClient
 
 client = AuthForgeClient(
@@ -60,14 +65,15 @@ license_key = input("Enter license key: ")
 
 if client.login(license_key):
     print("Activated!")
-    # Your app logic here. The app runs through the grace period by default:
-    # no further network calls until the session TTL expires.
+    # Your app logic here. The session renews itself while the app runs, and
+    # client.is_authenticated() turns False if it ends (revoked, expired, ...).
 else:
-    print("Invalid license key.")
-    exit(1)
+    failure = client.get_last_failure()
+    print(f"Activation failed: {failure['code'] if failure else 'unknown error'}")
+    sys.exit(1)
 ```
 
-To detect revocations quickly (or concurrent use), enable online check-ins:
+To pick up a revocation, an expiry or a device reset within minutes instead of at the end of the session, enable online check-ins:
 
 ```python
 client = AuthForgeClient(
@@ -87,13 +93,15 @@ client = AuthForgeClient(
 | `app_secret` | str | required for online APIs; `None` / `""` for `login_from_file` only | Your application secret from the AuthForge dashboard. Do not ship it in air-gapped binaries. |
 | `public_key` | `str \| Sequence[str]` | required | App Ed25519 public key(s) (base64) from dashboard. Pass one key, a list of keys, or a comma-separated string to trust multiple keys during rotation (see [Key rotation](#key-rotation)). |
 | `heartbeat_mode` | `str \| None` | `None` | Deprecated shim (see [Migrating from heartbeat_mode](#migrating-from-heartbeat_mode)). Use `online_heartbeat` instead. |
-| `heartbeat_interval` | int | `900` | Seconds between background checks (minimum `10`; default 15 min). Applies to both grace period checks and online check-ins. |
-| `api_base_url` | str | `https://auth.authforge.cc` | API endpoint |
-| `on_failure` | callable | `None` | Callback `(reason: str, exc: Exception | None)` on auth failure |
+| `heartbeat_interval` | int | `900` | Seconds between background checks (minimum `10`; default 15 min). Applies to both grace period checks and online check-ins. Keep it below half the session TTL: the constructor warns on stderr when it is not, since sessions may lapse between checks. |
+| `api_base_url` | str | `https://auth.authforge.cc` | API endpoint. Must be `https://`; plain `http://` is accepted only for `127.0.0.1`, `::1` or `localhost` (a local test server), anything else raises `ValueError`. |
+| `on_failure` | callable | `None` | Callback `(reason: str, exc: Exception | None)` on auth failure (see [Failure Handling](#failure-handling)) |
 | `request_timeout` | int | `15` | HTTP request timeout in seconds |
-| `ttl_seconds` | `int \| None` | `None` (server default: 86400) | The grace period duration: how long the app keeps running on the signed session without contacting AuthForge. Server clamps to `[3600, 604800]` (1h to 7d); preserved across check-in refreshes. |
+| `ttl_seconds` | `int \| None` | `None` (server default: 86400) | The session TTL: how long the app keeps running on one signed session. Server clamps to `[3600, 604800]` (1h to 7d); preserved across check-in refreshes and sent with renewals. |
 | `hwid_override` | `str \| None` | `None` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of deriving the HWID from the OS machine id. |
-| `online_heartbeat` | bool (keyword-only) | `False` | Enable online check-ins: periodic `POST /auth/heartbeat` for fast revocation and concurrent-use detection. |
+| `online_heartbeat` | bool (keyword-only) | `False` | Enable online check-ins: periodic `POST /auth/heartbeat`, which picks up a revocation, an expiry or a device reset within one interval. |
+| `auto_renew` | bool (keyword-only) | `True` | Keep the session while the app runs: refresh it with one check-in near its end and renew a lapsed one with `POST /auth/renew` (see [Session renewal](#session-renewal)). `False` restores 2.0.1: the session ends when its TTL runs out. |
+| `exit_on_failure` | bool (keyword-only) | `False` | `True` restores 2.0.1: a failure with no `on_failure`, or whose `on_failure` raises, ends the process with `os._exit(1)`. Off by default: `login()` returns `False` and a background failure ends the session, not the process. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -125,11 +133,21 @@ first (primary) entry.
 
 ## Grace period and online check-ins
 
-**Grace period (default).** After a successful activation, the SDK re-verifies the cached signed session payload and checks the expiry timestamp locally at each `heartbeat_interval`: no network calls. When the session TTL expires, it triggers failure with `session_expired`. The grace period is **session continuation within the session TTL** (default 24h, server clamps 1h to 7d) after one successful online activation. It is not persistent offline licensing, and a mid-session revocation is not picked up until the next online validate or check-in.
+**Grace period (default).** After a successful activation, the SDK re-verifies the cached signed session payload locally at each `heartbeat_interval`. With `auto_renew` (the default) it keeps the session going: once a fifth of the session is left, or two check-in intervals if that is longer (the last 4.8 hours of the default 24-hour session), it sends one `/auth/heartbeat`, which refreshes the session for a full TTL and keeps your variables. A refresh that fails for a transient reason (network, `rate_limited`, `no_credits`, ...) is not reported and is tried again at the next tick; a definitive answer (`revoked`, `expired`, `hwid_mismatch`, ...) ends the session. A session that runs out anyway is renewed (see [Session renewal](#session-renewal)). With `auto_renew=False` nothing is sent after `login()` and the session ends with `session_expired` when its TTL runs out, as in 2.0.1. The grace period is not persistent offline licensing, and a mid-session revocation is not picked up until the next check-in or renewal.
 
-**Online check-ins (opt-in, `online_heartbeat=True`).** The SDK calls `/auth/heartbeat` every `heartbeat_interval` seconds with a fresh nonce, verifies signature + nonce, and triggers failure on invalid session state. Use this when you need fast revocation propagation or concurrent-use detection. A definitive rejection (`revoked`, `hwid_mismatch`, `blocked`, ...) clears the stored session immediately; every other failure (network, `rate_limited`, `system_error`, `no_credits`, unrecognized responses, ...) is transient and keeps it until the session TTL runs out. See [Background check failures](#background-check-failures). App and license variables arrive with `login()` only; check-in responses do not carry them, and the SDK keeps the values from login for the rest of the session.
+**Online check-ins (opt-in, `online_heartbeat=True`).** The SDK calls `/auth/heartbeat` every `heartbeat_interval` seconds with a fresh nonce, verifies signature + nonce (and, when the response names an HWID or license key, that they are this session's), and triggers failure on invalid session state. Use this to pick up a revocation, an expiry or a device reset within one interval; check-ins do not detect two copies of the app running on one device ID. A definitive rejection (`revoked`, `hwid_mismatch`, `blocked`, ...) clears the stored session immediately; every other failure (network, `rate_limited`, `system_error`, `no_credits`, unrecognized responses, ...) is transient and keeps it until the session runs out. With `auto_renew`, a check-in answered `session_expired` (an expired token after a long sleep, or one signed with a rotated secret) renews the session in the same tick instead of ending it, and so does a transient failure once the session has run out. See [Background check failures](#background-check-failures). App and license variables arrive with `login()` and renewals; check-in responses do not carry them, and the SDK keeps the values it has.
 
-Tune `ttl_seconds` to set the grace period duration (server default 24h, clamped to 1h to 7d).
+Tune `ttl_seconds` to set the session TTL (server default 24h, clamped to 1h to 7d).
+
+### Session renewal
+
+A session that has run out (the machine slept or was offline through its end, or a check-in was answered `session_expired`) is renewed with `POST /auth/renew`. The request carries the app id, app secret, license key, HWID, a fresh nonce and `ttl_seconds` when set, and the response is checked like a login response (signature, nonce, HWID and license key). A renewal replaces the session and both variable maps, so variables edited since login arrive with it, and it is silent: nothing reaches `on_failure`. It never takes a seat: a device whose seat was reset, or that is past a lowered seat count, gets `hwid_mismatch` and the session ends; only `login()` can take a free seat.
+
+A definitive answer ends the session with its code. A transient failure keeps the session while it has time left (reported as a transient `heartbeat_failed` with online check-ins, silent in default mode) and the next tick tries again; once the session has run out, it ends with `session_expired`. A server without the route answers 404, which counts as transient, so against an older deployment a session ends at the end of its TTL as before.
+
+**Price.** A renewal costs **1 credit**, like a validate. The default-mode refresh near the end of a session is a check-in, billed like any other (every 10th check-in per license, so 1/10 credit). A default-mode process that runs for days pays one check-in per session lifetime, and a renewal only when it could not refresh in time (offline for the end of the session, a sleep longer than the TTL, a secret rotation). At a zero balance renewals are refused (`no_credits`), so a session that needs one ends with `session_expired`, as it would have without renewal.
+
+**Clocks.** A session's lifetime comes from the signed response itself: `expiresIn` minus the server's `timestamp`, never past the license's own expiry. It is counted from when the response arrived, on both the monotonic and the wall clock, whichever has advanced more. So a local clock that is wrong by a constant amount (a wrong time zone, a dual-boot offset) does not matter, setting the clock back does not stretch a session, and sleep still counts. `is_authenticated()` applies this rule when you call it: it turns `False` as soon as the session has run out, not only at the next background check, and for an offline `.authforge` file once the file's `expiresAt` has passed. A login, check-in or renewal response whose session has no time left is rejected with `session_expired`.
 
 ## Offline license files (`.authforge`)
 
@@ -139,8 +157,8 @@ For machines that never connect to the internet, the operator mints a **signed o
 | --- | --- | --- |
 | Needs network | Once, at `login()` | Never on the end machine |
 | What is verified | Signed *session* from `/auth/validate` | Signed *document* minted in the cloud |
-| Lifetime | Session TTL: 1h to 7d | Operator-chosen expiry or lifetime (perpetual licenses only) |
-| Revocation | Picked up at the next online validate / check-in | **Not** reachable: the file stays valid until its own expiry |
+| Lifetime | Session TTL: 1h to 7d, renewed while the app runs (`auto_renew`) | Operator-chosen expiry or lifetime (perpetual licenses only) |
+| Revocation | Picked up at the next check-in or renewal | **Not** reachable: the file stays valid until its own expiry |
 | Cost | 1 credit per `login()` | 1 credit per mint; verifying is free |
 
 ```python
@@ -165,7 +183,7 @@ if client.login_from_file("license.authforge"):
 
 Since 2.0 every AuthForge SDK computes the same HWID for the same app id and machine, but HWIDs collected before upgrading to 2.0 no longer match: collect the HWID again after upgrading. After `login_from_file()`, `get_session_kind()` returns `"offline"` (`"online"` after `login()`, `None` when logged out).
 
-`verify_license_file()` (module function and client method) performs the same checks without touching client state. Failure codes, in check order: `bad_armor`, `bad_signature`, `unsupported_version`, `malformed_payload`, `wrong_app`, `expired`, `hwid_mismatch`. `login_from_file()` reports them through `on_failure("offline_login_failed", exc)` and returns `False`; it never calls `os._exit`.
+`verify_license_file()` (module function and client method) performs the same checks without touching client state. Failure codes, in check order: `bad_armor`, `bad_signature`, `unsupported_version`, `malformed_payload`, `wrong_app`, `expired`, `hwid_mismatch`. `login_from_file()` reports them through `on_failure("offline_login_failed", exc)` and `get_last_failure()` (code `read_error` when the file cannot be read) and returns `False`; it never calls `os._exit`, even with `exit_on_failure=True`.
 
 File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label/variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors.
 
@@ -259,7 +277,8 @@ For code that still reads it, `client.heartbeat_mode` remains available and refl
 ## Billing
 
 - **1 `login()` or `validate_license()` call = 1 credit** (one `/auth/validate` debit each).
-- **10 online check-ins on the same license = 1 credit** (billed every 10th successful `/auth/heartbeat`). Grace period checks are local and free.
+- **1 renewal (`POST /auth/renew`) = 1 credit**, the price of a validate (see [Session renewal](#session-renewal)).
+- **10 online check-ins on the same license = 1 credit** (billed every 10th successful `/auth/heartbeat`). Grace period checks are local and free, except the one refresh check-in per session lifetime that `auto_renew` sends, which is billed like any check-in.
 - **1 new offline activation (`activate_offline()`) = 2 credits**, charged to the app owner; re-activating the same machine is free. `login_from_file()` is always free.
 
 A desktop app running 6h/day with online check-ins at a 15-minute interval burns ~3-4 credits/day. The server enforces `/auth/heartbeat` at 6 requests/minute per license key, so keep intervals at 10 seconds or higher and pick the interval based on how fast you need revocations to propagate (they always land on the **next** check-in).
@@ -270,24 +289,33 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 |---|---|---|
 | `login(license_key)` | `bool` | Activates: validates the key online and stores the signed session (`sessionToken`, `expiresIn`, `appVariables`, `licenseVariables`) |
 | `validate_license(license_key)` | `ValidateLicenseResult` | Same `/auth/validate` + signatures as `login`; does not store session or start background checks; returns a dict with `valid` / `code` and **never** calls `on_failure` or `os._exit` |
-| `self_ban(...)` | `dict` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke (session-authenticated only). Raises `ValueError` on any failure (a network failure as `AuthForgeError` `network_error` / `timeout`); never calls `on_failure` or `os._exit` |
+| `self_ban(...)` | `dict` | Requests `/auth/selfban` to blacklist the HWID (and the IP with `blacklist_ip=True`) and optionally revoke (session-authenticated only). Raises `ValueError` on any failure (a network failure as `AuthForgeError` `network_error` / `timeout`); never calls `on_failure` or `os._exit` |
 | `login_from_file(path_or_text)` | `bool` | Authorizes from an offline `.authforge` file with no network; never starts background checks; failures go to `on_failure("offline_login_failed", …)` |
 | `activate_offline(license_key, path=None)` | `bool` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file, verified locally, written atomically to `path` and applied like `login_from_file`. Needs the App Secret; raises `AuthForgeError` on refusal; never calls `on_failure` or `os._exit` |
 | `verify_license_file(path_or_text, *, now=None)` | `VerifyLicenseFileResult` | Verifies a `.authforge` file with this client's app id / keys / HWID without changing state |
 | `get_offline_license()` | `dict \| None` | Metadata of the offline file in use (`jti`, `expires_at`, `hwid_policy`, …) |
 | `get_session_kind()` | `"online" \| "offline" \| None` | Which kind of session the client holds (`None` when logged out) |
 | `get_hwid()` | `str` | The HWID this client sends (or `hwid_override`); customers share it to receive a bound file |
+| `get_hwid_source()` | `"machine-id" \| "legacy" \| "override"` | Where `get_hwid()` comes from (see [Hardware ID](#hardware-id)) |
+| `get_last_failure()` | `LastFailure \| None` | The last failure reported: a dict with `reason` (`login_failed`, `heartbeat_failed` or `offline_login_failed`), `code` and `error` (the exception `on_failure` got). Recorded with or without `on_failure`; a successful `login()` / `login_from_file()` clears it, `logout()` does not |
 | `create_activation_request(**kwargs)` | `str` | Unsigned `.authforge-request` for this machine. No network, no secret. Hostname omitted unless `include_machine_name=True` |
 | `write_activation_request(path, **kwargs)` | `None` | Writes that file as UTF-8 |
 | `logout()` | `None` | Stops background checks and clears all session/auth state |
-| `is_authenticated()` | `bool` | True when an active authenticated session exists |
+| `is_authenticated()` | `bool` | True while the online session has time left (by the rule in [Clocks](#session-renewal)) or the offline file has not expired. Never ends the session or calls `on_failure` |
 | `get_session_data()` | `dict \| None` | Decoded payload of the latest signed response. After an online check-in that is the check-in payload, which has no `appVariables`, `licenseVariables`, `hwid` or `licenseKey`: read variables with the two getters below |
 | `get_app_variables()` | `dict \| None` | App-scoped variables map, as received at login; kept across online check-ins |
 | `get_license_variables()` | `dict \| None` | License-scoped variables map, as received at login; kept across online check-ins |
 
 ## Failure Handling
 
-If authentication fails (activation rejected, check-in fails, signature mismatch, grace period expired, etc.), the SDK calls your `on_failure` callback if one is provided. Without a callback, a transient background check failure (network outage, `rate_limited`, `system_error`, ...) writes a one-line warning to stderr and check-ins continue; every other failure (a rejected `login()`, a definitive check-in answer, the grace period running out) **calls `os._exit(1)` to terminate the process**, so your app cannot keep running without a valid license. `os._exit` skips all cleanup, so set `on_failure` if your app has anything to save.
+If authentication fails (activation rejected, check-in fails, signature mismatch, session ran out, etc.), the SDK calls your `on_failure` callback if one is provided, and records the failure for `get_last_failure()` either way. It never ends your process unless you pass `exit_on_failure=True`:
+
+- A failed `login()` returns `False`; `get_last_failure()["code"]` says why (`invalid_key`, `hwid_mismatch`, `network_error`, ...). Nothing is written to stderr.
+- A background failure that ends the session (a definitive check-in answer, a refused renewal, a session that ran out and could not be renewed) clears the session and stops the background checks. Without a callback the SDK writes one line to stderr, `AuthForge: session ended (<code>)`. Check `is_authenticated()` where your app needs a license.
+- A transient failure of an online check-in, without a callback, writes `AuthForge: background check failed (<code>); retrying next interval` to stderr and check-ins continue.
+- An `on_failure` that raises is ignored.
+
+`exit_on_failure=True` restores 2.0.1 exactly: a failure with no `on_failure`, or whose `on_failure` raises, **calls `os._exit(1)` to terminate the process**. `os._exit` skips all cleanup. `login_from_file()`, `validate_license()`, `activate_offline()` and `self_ban()` never end the process, with or without it.
 
 **`validate_license()`** does not trigger `on_failure` or `os._exit`: check `result["valid"]` and `result["code"]`.
 
@@ -300,11 +328,10 @@ Recognized server errors (`KNOWN_SERVER_ERRORS`):
 
 **`self_ban()`** does not trigger `on_failure` or `os._exit` either: every failure raises, a server rejection as `ValueError(code)` and a network failure as `AuthForgeError` with `exc.code` `network_error` or `timeout`.
 
-Request retries are automatic inside the internal HTTP layer:
+Request retries are automatic inside the internal HTTP layer, and every attempt carries a fresh nonce:
 - `rate_limited`, or HTTP 429 with no error code: retry after 2s, then 5s (max 3 attempts total)
 - `no_credits`, `demo_quota_exceeded` and `app_burn_cap_reached` also arrive as HTTP 429 but are never retried immediately; online check-ins try again at the next interval
-- network failure: retry once after 2s
-- every retry regenerates a fresh nonce
+- no HTTP response at all (connection refused, reset or closed before an answer, timeout): sent once more after 2s. Any HTTP response, an error status or a response cut off in its body included, is final, since the server may already have acted on the request
 
 ### Background check failures
 
@@ -317,10 +344,10 @@ A failed check-in only counts as an AuthForge verdict when the body is a JSON ob
 
 | Kind | Codes | What the SDK does |
 |---|---|---|
-| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound to the license, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (also raised locally when the grace period or session TTL runs out), `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` (plus the `activate_offline()`-only codes `offline_activation_*` and `offline_file_rejected`) | Clears the stored session (as `logout()` does) and stops background checks **before** calling `on_failure`, so the grace period cannot keep the app running on it. `on_failure` may call `login()` again. |
-| Transient | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_<status>`, `invalid_json_response`, `unexpected_response`, `nonce_mismatch`, any unrecognized code | Keeps the session and checks in again on the next `heartbeat_interval`. Once the signed session's TTL has passed, the next transient failure is reported as a fatal `session_expired` instead. |
+| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound to the license, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (also raised locally when the session runs out and is not renewed), `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` (plus the `activate_offline()`-only codes `offline_activation_*` and `offline_file_rejected`) | Clears the stored session (as `logout()` does) and stops background checks **before** calling `on_failure`, so the grace period cannot keep the app running on it. `on_failure` may call `login()` again. With `auto_renew`, a check-in answered `session_expired` renews the session instead (see [Session renewal](#session-renewal)). |
+| Transient | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_<status>`, `invalid_json_response`, `unexpected_response`, `nonce_mismatch`, any unrecognized code | Keeps the session and checks in again on the next `heartbeat_interval`. Once the session has run out, a transient failure renews it (`auto_renew`), and is reported as a fatal `session_expired` when there is no renewal or the renewal fails too. |
 
-Transient failures only keep checking in if `on_failure` returns normally. Without a callback, a transient failure prints `AuthForge: background check failed (<code>); retrying next interval` to stderr and check-ins continue; a fatal one, including the `session_expired` a transient failure becomes once the session TTL has passed, still ends the process with `os._exit(1)`. Network failures are reported once, with code `network_error` or `timeout`: as `heartbeat_failed` from check-ins and as `login_failed` from `login()`, never as a separate `network_error` reason. `activate_offline()` and `self_ban()` raise them as `AuthForgeError` instead.
+Transient failures keep checking in whether `on_failure` returns or raises. Without a callback, a transient failure prints `AuthForge: background check failed (<code>); retrying next interval` to stderr and check-ins continue; a fatal one, including the `session_expired` a transient failure becomes once the session has run out, ends the session and prints `AuthForge: session ended (<code>)` (or calls `os._exit(1)` with `exit_on_failure=True`). In default mode the refresh check-in and renewals report no transient failures at all: the next tick tries again. Network failures are reported once, with code `network_error` or `timeout`: as `heartbeat_failed` from check-ins and as `login_failed` from `login()`, never as a separate `network_error` reason. `activate_offline()` and `self_ban()` raise them as `AuthForgeError` instead.
 
 `on_failure` runs on the background heartbeat thread with no SDK lock held, so calling `logout()`, `is_authenticated()` or `login()` from it is safe. A check-in that is still in flight when you call `logout()` or `login()` is discarded: it cannot restore the old session or report a failure for it.
 
@@ -336,8 +363,8 @@ license_lost = threading.Event()
 def handle_auth_failure(reason, exc):
     if reason == "heartbeat_failed" and isinstance(exc, AuthForgeError) and exc.transient:
         # Connectivity problem or AuthForge overloaded: keep running. The SDK
-        # retries every heartbeat_interval and reports session_expired (fatal)
-        # once the ttl_seconds grace period is used up.
+        # retries every heartbeat_interval; once the session has run out it
+        # renews it, and reports session_expired (fatal) if that fails too.
         print(f"AuthForge check-in failed ({exc.code}), retrying", file=sys.stderr)
         return
     code = exc.code if isinstance(exc, AuthForgeError) else exc
@@ -372,7 +399,7 @@ If your main thread is blocked (for example in `input()` or a long `time.sleep()
 Use `self_ban()` when anti-tamper checks trigger:
 
 ```python
-# Post-session (authenticated): defaults to revoke + HWID/IP blacklist.
+# Post-session (authenticated): defaults to revoke + HWID blacklist.
 client.self_ban()
 
 # Pre-session: pass license_key, SDK automatically disables revoke_license.
@@ -381,10 +408,12 @@ client.self_ban(license_key="AF-XXXX-XXXX-XXXX")
 # Custom flags:
 client.self_ban(
     blacklist_hwid=True,
-    blacklist_ip=True,
+    blacklist_ip=True,   # off by default, see below
     revoke_license=False,
 )
 ```
+
+`blacklist_ip` defaults to `False` (it was `True` up to 2.0.1): one IP address is often shared by an office, a school or a carrier's NAT, and blacklisting it blocks everyone behind it. Pass `blacklist_ip=True` to block the IP as well. The SDK always sends the flag; for a raw HTTP call that leaves it out, the server still blocks the IP.
 
 `self_ban()` automatically chooses mode:
 - Uses post-session mode when a session token is available (`session_token` arg or current SDK session).
@@ -397,9 +426,9 @@ client.self_ban(
 
 1. **Activate**: `login()` uses `hwid_override` if provided; otherwise it derives the HWID from the OS machine id (see [Hardware ID](#hardware-id)). It then generates a random nonce and sends everything to the AuthForge API. The server validates the license key, binds the HWID, deducts a credit, and returns a signed payload with a TTL. The SDK verifies the Ed25519 signature and nonce to prevent replay attacks, and checks that the payload names the HWID and license key it sent so a response issued for another device or license is rejected.
 
-2. **Background checks**: a daemon thread wakes at the configured interval. By default it enforces the grace period: it re-verifies the stored signature and checks expiry without network calls. With `online_heartbeat=True`, it instead sends `/auth/heartbeat` with a fresh nonce and verifies the response.
+2. **Background checks**: a daemon thread wakes at the configured interval. By default it enforces the grace period: it re-verifies the stored signature and checks how much of the session is left; with `auto_renew` it also refreshes the session with one check-in near its end and renews it once it has run out. With `online_heartbeat=True`, it sends `/auth/heartbeat` with a fresh nonce at every interval and verifies the response.
 
-3. **Crypto**: both `/validate` and `/heartbeat` responses are signed by AuthForge with your app's Ed25519 private key. The SDK verifies every signed `payload` using your configured `public_key` and rejects tampered responses.
+3. **Crypto**: `/validate`, `/heartbeat` and `/renew` responses are all signed by AuthForge with your app's Ed25519 private key. The SDK verifies every signed `payload` using your configured `public_key` and rejects tampered responses.
 
 4. **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-python/<version>` (for example `authforge-python/2.0.1`), so AuthForge can see which SDK versions are in use. It contains nothing but the SDK name and version.
 
@@ -419,7 +448,9 @@ where `machine_id` is the operating system's own machine id, trimmed and lowerca
 
 These ids survive network changes, renames, disk usage and USB devices. Including the app id means two different apps on the same machine get unrelated HWIDs. Every AuthForge SDK computes the same value for the same app id and machine; `hwid_vectors.json` pins this. The HWID is sent with every auth request so the server can enforce per-device license limits.
 
-If no valid OS id can be read (for example a container without `/etc/machine-id`), the SDK falls back to `legacy:<the pre-2.0 fingerprint of MAC, CPU and disk serial>` as the machine id. Containers built from one image can also share a baked-in machine id, so for containers prefer `hwid_override` with an identifier you control.
+If no valid OS id can be read (for example a container without `/etc/machine-id`), the SDK falls back to `legacy:<the pre-2.0 fingerprint of MAC, CPU and disk serial>` as the machine id, which can change with hardware or network changes. It then writes one line to stderr naming the reason, `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID`, and `get_hwid_source()` returns `"legacy"` (otherwise `"machine-id"`, or `"override"` with `hwid_override`). On macOS a failed `ioreg` run (2 s deadline) is tried once more with a 5 s deadline before falling back.
+
+**Cloned machines share a machine id.** A disk image cloned without sysprep keeps Windows' `MachineGuid`, VM templates copy `/etc/machine-id`, and a container image with a machine id baked in (or a container that mounts the host's) gives every copy the same id. All those machines then get the same HWID: one seat covers all of them, and an HWID blacklist entry or self-ban for one blocks all of them. Regenerate the id on every clone (sysprep on Windows; on Linux, remove `/etc/machine-id` and run `systemd-machine-id-setup`; do not bake a machine id into container images or mount the host's), or pass a per-instance `hwid_override` with an identifier you control.
 
 The helpers `hwid_from_machine_id`, `normalize_machine_id`, `parse_ioreg_platform_uuid` and `parse_reg_query_machine_guid` are exported for tooling and tests.
 
@@ -427,7 +458,7 @@ For non-device identities (for example Telegram users), pass `hwid_override` suc
 
 ## Test Vectors
 
-The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK suite for `activate_offline()`: mocked `/auth/offline/activate` responses with the expected written file, session and error code. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK suite for HWID v2: derivation, machine id normalization, and the `ioreg` / `reg query` parsers.
+The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK suite for `activate_offline()`: mocked `/auth/offline/activate` responses with the expected written file, session and error code. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK suite for HWID v2: derivation, machine id normalization, and the `ioreg` / `reg query` parsers. `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) holds the cross-SDK session scenarios: the default-mode refresh, lost responses, renewal, online check-ins, the clocks and login responses; the test suite runs them against a real HTTP server on 127.0.0.1.
 
 ## Requirements
 

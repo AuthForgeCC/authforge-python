@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Changed (check these when upgrading)
+
+- **The SDK no longer ends your process.** Without `on_failure`, a failed `login()` now returns `False` instead of calling `os._exit(1)`, and a background failure that ends the session (a definitive check-in answer, a refused renewal, a session that ran out) clears the session, stops the background checks and writes one line to stderr, `AuthForge: session ended (<code>)`. An `on_failure` that raises is ignored. Apps that relied on the exit should check `is_authenticated()` or pass `exit_on_failure=True`, which restores 2.0.1 exactly. `get_last_failure()` returns the `reason`, `code` and exception of the last failure, with or without a callback, so the quick start's else branch can say why `login()` failed.
+- **Sessions renew while the app runs (`auto_renew=True`, keyword-only, on by default).** Up to 2.0.1 a default-mode process lost its license when the session TTL ran out (about a day after start), and an online check-in answered `session_expired` (after a long sleep, or a secret rotation) ended the session. Now the default mode sends one check-in once a fifth of the session is left (or two check-in intervals, if that is longer), which refreshes the session at the check-in price (1/10 credit), and a session that has run out is renewed with `POST /auth/renew` at the price of a validate (1 credit). A renewal never takes a seat and replaces both variable maps. Online check-ins renew when answered `session_expired`, or when a transient failure comes after the session ran out. `auto_renew=False` restores 2.0.1. Needs the `/auth/renew` route on the server; against an older server a session ends at the end of its TTL as before.
+- **`self_ban()` no longer blacklists the IP address by default.** `blacklist_ip` now defaults to `False` (it was `True`): an IP address is often shared by an office, a school or a carrier's NAT. Pass `blacklist_ip=True` to keep the old behaviour.
+- **Plain `http://` base URLs are refused.** The constructor raises `ValueError` for an `http://` `api_base_url` unless the host is `127.0.0.1`, `::1` or `localhost`, since the app secret and license keys would travel in clear text.
+- **Session lifetime is measured from the signed response, on two clocks.** A session lasts `expiresIn` minus the server's signed `timestamp` (never past the license's `licenseExpiresAt`), counted from its arrival on the monotonic and the wall clock, whichever advanced more. A local clock that is wrong by a constant amount no longer shortens or stretches sessions, setting the clock back no longer stretches one, and sleep still counts. A login, check-in or renewal whose signed session has no time left fails with `session_expired`.
+- **`is_authenticated()` turns `False` as soon as the session has run out** (and, after `login_from_file()`, once the file's `expiresAt` has passed), not only at the next background check. It is a pure query: it never ends the session or calls `on_failure`.
+- **A check-in response for another device or license ends the session.** When a signed `/auth/heartbeat` response names an `hwid` or `licenseKey`, it must be this session's; otherwise the check-in fails with `signature_mismatch` (fatal), as a login response already did.
+
+### Fixes
+
+- **Every HTTP attempt sends a fresh nonce.** The network retry reused the first attempt's nonce, so a request whose response was lost after the server recorded its nonce failed with `replay_detected`. Each response is now checked against the nonce of the attempt that produced it.
+- **A connection closed before the response is retried and reported as a network failure.** `http.client.RemoteDisconnected`, a reset connection or a timeout while waiting for the response escaped as an unknown error without the retry; they are now sent once more and then fail with `network_error` or `timeout`. A request is resent only when no HTTP response arrived; a response cut off in its body is not resent, since the server may have acted on it.
+
+### Added
+
+- `get_hwid_source()`: `"machine-id"`, `"override"` or `"legacy"` (the pre-2.0 fingerprint, used only when the OS machine id cannot be read). Falling back now writes one line to stderr naming the reason: `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID`.
+- On macOS a failed `ioreg` run (2 s deadline) is tried once more with a 5 s deadline before falling back to the legacy fingerprint.
+- The constructor warns once on stderr when `heartbeat_interval` is at least half the session TTL: `AuthForge: heartbeatInterval <n>s is at least half the session TTL <ttl>s; sessions may lapse between background checks`.
+- `login_from_file()` failures are recorded for `get_last_failure()` too (code `read_error` when the file cannot be read).
+- The README documents cloned machines (images without sysprep, VM templates, containers) sharing one machine id, and so one HWID: regenerate the id per clone or pass a per-instance `hwid_override`.
+- Tests run the shared cross-SDK session scenarios `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) against a real HTTP server on 127.0.0.1.
+
 ## 2.0.1
 
 ### Fixes
