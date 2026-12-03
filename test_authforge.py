@@ -1736,7 +1736,148 @@ class HwidV2Tests(unittest.TestCase):
             stack.enter_context(patch("builtins.open", side_effect=OSError("boom")))
             if sys.platform == "win32":
                 stack.enter_context(patch("winreg.OpenKey", side_effect=OSError("boom")))
+            reasons: list = []
+            self.assertIsNone(authforge._read_os_machine_id(reasons))
             self.assertIsNone(authforge._read_os_machine_id())
+        self.assertTrue(reasons)
+        self.assertTrue(all("boom" in reason for reason in reasons), reasons)
+
+    def test_hwid_source(self) -> None:
+        with patch.object(authforge, "_read_os_machine_id", return_value="3f2504e0-4f89-11d3-9a0c-0305e82c3301"):
+            self.assertEqual(self._make_client().get_hwid_source(), "machine-id")
+        with patch.object(authforge, "_read_os_machine_id", return_value=None), patch.object(
+            AuthForgeClient, "_legacy_fingerprint", return_value="abc123"
+        ), patch("authforge.sys.stderr", io.StringIO()):
+            self.assertEqual(self._make_client().get_hwid_source(), "legacy")
+        with patch.object(authforge, "_read_os_machine_id", side_effect=AssertionError("must not run")):
+            self.assertEqual(self._make_client(hwid_override="custom").get_hwid_source(), "override")
+
+    def test_the_fallback_warns_once_naming_the_reason(self) -> None:
+        def unreadable(reasons=None):
+            reasons.extend(["/etc/machine-id does not exist", "/var/lib/dbus/machine-id does not exist"])
+            return None
+
+        stderr = io.StringIO()
+        with patch.object(authforge, "_read_os_machine_id", side_effect=unreadable), patch.object(
+            AuthForgeClient, "_legacy_fingerprint", return_value="abc123"
+        ), patch("authforge.sys.stderr", stderr):
+            client = self._make_client()
+            client.get_hwid()
+            client.get_hwid_source()
+        self.assertEqual(
+            stderr.getvalue(),
+            "AuthForge: could not read the OS machine id (/etc/machine-id does not exist; "
+            "/var/lib/dbus/machine-id does not exist); using the legacy fingerprint as the HWID\n",
+        )
+
+    def test_no_warning_with_a_machine_id_or_an_override(self) -> None:
+        stderr = io.StringIO()
+        with patch.object(
+            authforge, "_read_os_machine_id", return_value="3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+        ), patch("authforge.sys.stderr", stderr):
+            self._make_client()
+            self._make_client(hwid_override="custom")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def _ioreg_case(self):
+        case = next(c for c in self.vectors["ioreg"] if c["expect"])
+        return case["output"], authforge.normalize_machine_id(case["expect"])
+
+    def test_ioreg_is_tried_again_with_a_longer_deadline(self) -> None:
+        output, machine_id = self._ioreg_case()
+        ok = subprocess.CompletedProcess(["/usr/sbin/ioreg"], 0, output, "")
+        for label, first, reason in (
+            ("timeout", subprocess.TimeoutExpired(["/usr/sbin/ioreg"], 2), "ioreg timed out after 2 s"),
+            (
+                "spawn error",
+                OSError(35, "Resource temporarily unavailable"),
+                "ioreg could not run: OSError: [Errno 35] Resource temporarily unavailable",
+            ),
+            (
+                "non-zero exit",
+                subprocess.CompletedProcess(["/usr/sbin/ioreg"], 1, "", ""),
+                "ioreg exited with status 1",
+            ),
+            (
+                "no uuid",
+                subprocess.CompletedProcess(["/usr/sbin/ioreg"], 0, "nothing\n", ""),
+                "ioreg printed no usable IOPlatformUUID",
+            ),
+        ):
+            with self.subTest(case=label):
+                reasons: list = []
+                with patch.object(authforge.subprocess, "run", side_effect=[first, ok]) as run:
+                    self.assertEqual(authforge._read_macos_platform_uuid(reasons), machine_id)
+                self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [2, 5])
+                self.assertEqual(reasons, [reason])
+
+    def test_ioreg_runs_once_when_it_answers(self) -> None:
+        output, machine_id = self._ioreg_case()
+        ok = subprocess.CompletedProcess(["/usr/sbin/ioreg"], 0, output, "")
+        with patch.object(authforge.subprocess, "run", return_value=ok) as run:
+            self.assertEqual(authforge._read_macos_platform_uuid([]), machine_id)
+        self.assertEqual(run.call_count, 1)
+
+    def test_ioreg_failing_twice_falls_back_with_both_reasons(self) -> None:
+        reasons: list = []
+        with patch.object(
+            authforge.subprocess,
+            "run",
+            side_effect=[
+                subprocess.TimeoutExpired(["/usr/sbin/ioreg"], 2),
+                subprocess.TimeoutExpired(["/usr/sbin/ioreg"], 5),
+            ],
+        ):
+            self.assertIsNone(authforge._read_macos_platform_uuid(reasons))
+        self.assertEqual(reasons, ["ioreg timed out after 2 s", "ioreg timed out after 5 s"])
+
+    def test_linux_reads_the_first_usable_machine_id_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "machine-id")
+            empty = Path(tmp) / "empty"
+            empty.write_text("\n", encoding="utf-8")
+            dbus = Path(tmp) / "dbus-machine-id"
+            dbus.write_text("3f2504e04f8911d39a0c0305e82c3301\n", encoding="utf-8")
+            reasons: list = []
+            with patch.object(authforge, "_LINUX_MACHINE_ID_PATHS", (missing, str(empty), str(dbus))):
+                self.assertEqual(
+                    authforge._read_linux_machine_id(reasons),
+                    authforge.normalize_machine_id("3f2504e04f8911d39a0c0305e82c3301"),
+                )
+        self.assertEqual(reasons, [f"{missing} does not exist", f"{empty} holds no usable id"])
+
+    @unittest.skipUnless(sys.platform == "win32", "live MachineGuid check runs on Windows only")
+    def test_live_windows_hwid_is_the_registry_machine_guid(self) -> None:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Cryptography",
+            0,
+            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "MachineGuid")
+        client = self._make_client()
+        self.assertEqual(client.get_hwid_source(), "machine-id")
+        self.assertEqual(
+            client.get_hwid(), authforge.hwid_from_machine_id("test-app", authforge.normalize_machine_id(value))
+        )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "live /etc/machine-id check runs on Linux only")
+    def test_live_linux_hwid_is_the_machine_id_file(self) -> None:
+        machine_id = None
+        for path in authforge._LINUX_MACHINE_ID_PATHS:
+            try:
+                machine_id = authforge.normalize_machine_id(Path(path).read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            if machine_id:
+                break
+        if not machine_id:
+            self.skipTest("no machine id file on this system")
+        client = self._make_client()
+        self.assertEqual(client.get_hwid_source(), "machine-id")
+        self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", machine_id))
 
     @unittest.skipUnless(sys.platform == "darwin", "live IOPlatformUUID check runs on macOS only")
     def test_live_macos_hwid_matches_ioreg(self) -> None:
@@ -1749,10 +1890,11 @@ class HwidV2Tests(unittest.TestCase):
         ).stdout
         machine_id = authforge.normalize_machine_id(authforge.parse_ioreg_platform_uuid(output))
         self.assertIsNotNone(machine_id)
-        first = self._make_client().get_hwid()
-        second = self._make_client().get_hwid()
-        self.assertEqual(first, second)
-        self.assertEqual(first, authforge.hwid_from_machine_id("test-app", machine_id))
+        first = self._make_client()
+        second = self._make_client()
+        self.assertEqual(first.get_hwid(), second.get_hwid())
+        self.assertEqual(first.get_hwid(), authforge.hwid_from_machine_id("test-app", machine_id))
+        self.assertEqual(first.get_hwid_source(), "machine-id")
 
 
 _OMIT = object()

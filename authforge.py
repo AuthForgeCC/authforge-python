@@ -678,6 +678,10 @@ def is_transient_error(error: Union[str, BaseException, None]) -> bool:
 # Every SDK derives the same value; conformance is pinned by hwid_vectors.json.
 HWID_V2_PREFIX = "authforge-hwid-v2|"
 _MACHINE_ID_COMMAND_TIMEOUT = 2
+# The deadline of the one retry of a failed ioreg run (macOS).
+_MACHINE_ID_RETRY_TIMEOUT = 5
+# Where the HWID in use comes from (get_hwid_source()).
+HwidSource = Literal["machine-id", "legacy", "override"]
 _LINUX_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 _MACHINE_ID_RE = re.compile(r"[0-9a-f-]+")
 _ALL_ZERO_MACHINE_ID_RE = re.compile(r"[0-]+")
@@ -726,45 +730,102 @@ def parse_reg_query_machine_guid(output: Optional[str]) -> Optional[str]:
     return None
 
 
-def _read_os_machine_id() -> Optional[str]:
-    """The normalized OS machine id, or ``None``. Never raises."""
+def _read_os_machine_id(reasons: Optional[List[str]] = None) -> Optional[str]:
+    """The normalized OS machine id, or ``None``. Never raises.
+
+    Without an id, the reasons it could not be read are appended to
+    ``reasons`` (the client names them in its fallback warning).
+    """
+    found: List[str] = []
+    machine_id: Optional[str] = None
     try:
         if sys.platform == "darwin":
+            machine_id = _read_macos_platform_uuid(found)
+        elif sys.platform.startswith("linux"):
+            machine_id = _read_linux_machine_id(found)
+        elif sys.platform == "win32":
+            machine_id = _read_windows_machine_guid(found)
+        else:
+            found.append(f"no machine id source on {sys.platform}")
+    except Exception as exc:  # fall through to the legacy fingerprint
+        machine_id = None
+        found.append(_describe_exception(exc))
+    if machine_id is None and reasons is not None:
+        reasons.extend(found or ["unknown"])
+    return machine_id
+
+
+def _describe_exception(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _read_macos_platform_uuid(reasons: List[str]) -> Optional[str]:
+    # ioreg is a child process, which a loaded machine (a login, a security
+    # scan) can be slow to start: a failed run is tried once more with a
+    # longer deadline before the client falls back to the legacy fingerprint.
+    for timeout in (_MACHINE_ID_COMMAND_TIMEOUT, _MACHINE_ID_RETRY_TIMEOUT):
+        try:
             result = subprocess.run(
                 ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
                 capture_output=True,
                 text=True,
-                timeout=_MACHINE_ID_COMMAND_TIMEOUT,
+                timeout=timeout,
             )
-            if result.returncode != 0:
-                return None
-            return normalize_machine_id(parse_ioreg_platform_uuid(result.stdout))
-        if sys.platform.startswith("linux"):
-            for path in _LINUX_MACHINE_ID_PATHS:
-                try:
-                    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                        machine_id = normalize_machine_id(handle.read())
-                except Exception:
-                    continue  # missing or unreadable: try the next source
-                if machine_id:
-                    return machine_id
-            return None
-        if sys.platform == "win32":
-            import winreg
-
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Cryptography",
-                0,
-                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-            ) as key:
-                value, value_type = winreg.QueryValueEx(key, "MachineGuid")
-            if value_type != winreg.REG_SZ or not isinstance(value, str):
-                return None
-            return normalize_machine_id(value)
-    except Exception:
-        pass  # fall through to the legacy fingerprint
+        except subprocess.TimeoutExpired:
+            reasons.append(f"ioreg timed out after {timeout} s")
+            continue
+        except OSError as exc:
+            reasons.append(f"ioreg could not run: {_describe_exception(exc)}")
+            continue
+        if result.returncode != 0:
+            reasons.append(f"ioreg exited with status {result.returncode}")
+            continue
+        machine_id = normalize_machine_id(parse_ioreg_platform_uuid(result.stdout))
+        if machine_id:
+            return machine_id
+        reasons.append("ioreg printed no usable IOPlatformUUID")
     return None
+
+
+def _read_linux_machine_id(reasons: List[str]) -> Optional[str]:
+    for path in _LINUX_MACHINE_ID_PATHS:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                machine_id = normalize_machine_id(handle.read())
+        except FileNotFoundError:
+            reasons.append(f"{path} does not exist")
+            continue
+        except Exception as exc:  # unreadable: try the next source
+            reasons.append(f"{path}: {_describe_exception(exc)}")
+            continue
+        if machine_id:
+            return machine_id
+        reasons.append(f"{path} holds no usable id")
+    return None
+
+
+def _read_windows_machine_guid(reasons: List[str]) -> Optional[str]:
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Cryptography",
+            0,
+            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+        ) as key:
+            value, value_type = winreg.QueryValueEx(key, "MachineGuid")
+    except OSError as exc:
+        reasons.append(f"MachineGuid: {_describe_exception(exc)}")
+        return None
+    if value_type != winreg.REG_SZ or not isinstance(value, str):
+        reasons.append("MachineGuid is not a string value")
+        return None
+    machine_id = normalize_machine_id(value)
+    if not machine_id:
+        reasons.append("MachineGuid holds no usable id")
+    return machine_id
 
 
 def _warn(message: str) -> None:
@@ -904,6 +965,7 @@ class AuthForgeClient:
         self._authenticated = False
         self._offline_license: Optional[Dict[str, Any]] = None
         self._last_failure: Optional[LastFailure] = None
+        self._hwid_source: HwidSource = "machine-id"
         self._hwid = self._resolve_hwid(hwid_override)
         self._ed25519_public_keys: List[Ed25519PublicKey] = [
             self._load_public_key(k) for k in public_key_list
@@ -916,6 +978,15 @@ class AuthForgeClient:
         an offline ``.authforge`` file can be bound to it.
         """
         return self._hwid
+
+    def get_hwid_source(self) -> HwidSource:
+        """Where :meth:`get_hwid` comes from: ``"machine-id"`` (the OS machine
+        id: Windows MachineGuid, macOS IOPlatformUUID, Linux /etc/machine-id),
+        ``"override"`` (``hwid_override``) or ``"legacy"``: the pre-2.0
+        fingerprint, used only when the machine id could not be read, which
+        can change with hardware or network changes. The constructor writes
+        one line to stderr naming the reason when it falls back."""
+        return self._hwid_source
 
     def create_activation_request(
         self,
@@ -1883,8 +1954,17 @@ class AuthForgeClient:
         return obj
 
     def _get_hwid(self) -> str:
-        machine_id = _read_os_machine_id() or "legacy:" + self._legacy_fingerprint()
-        return hwid_from_machine_id(self.app_id, machine_id)
+        reasons: List[str] = []
+        machine_id = _read_os_machine_id(reasons)
+        if machine_id:
+            self._hwid_source = "machine-id"
+            return hwid_from_machine_id(self.app_id, machine_id)
+        self._hwid_source = "legacy"
+        _warn(
+            f"AuthForge: could not read the OS machine id ({'; '.join(reasons) or 'unknown'}); "
+            "using the legacy fingerprint as the HWID"
+        )
+        return hwid_from_machine_id(self.app_id, "legacy:" + self._legacy_fingerprint())
 
     # Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
     def _legacy_fingerprint(self) -> str:
@@ -1898,6 +1978,7 @@ class AuthForgeClient:
         if isinstance(hwid_override, str):
             trimmed = hwid_override.strip()
             if trimmed:
+                self._hwid_source = "override"
                 return trimmed
         return self._get_hwid()
 
