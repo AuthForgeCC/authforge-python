@@ -413,7 +413,7 @@ client.self_ban(
 )
 ```
 
-`blacklist_ip` defaults to `False` (it was `True` up to 2.0.1): one IP address is often shared by an office, a school or a carrier's NAT, and blacklisting it blocks everyone behind it. Pass `blacklist_ip=True` to block the IP as well. The SDK always sends the flag; for a raw HTTP call that leaves it out, the server still blocks the IP.
+`blacklist_ip` defaults to `False` (it was `True` up to 2.0.1): one IP address is often shared by an office, a school or a carrier's NAT, and blacklisting it blocks everyone behind it. Pass `blacklist_ip=True` to block the IP as well. The SDK always sends the flag; the server, too, blocks the IP only when a request asks for it.
 
 `self_ban()` automatically chooses mode:
 - Uses post-session mode when a session token is available (`session_token` arg or current SDK session).
