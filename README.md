@@ -430,7 +430,7 @@ client.self_ban(
 
 3. **Crypto**: `/validate`, `/heartbeat` and `/renew` responses are all signed by AuthForge with your app's Ed25519 private key. The SDK verifies every signed `payload` using your configured `public_key` and rejects tampered responses.
 
-4. **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-python/<version>` (for example `authforge-python/2.0.1`), so AuthForge can see which SDK versions are in use. It contains nothing but the SDK name and version.
+4. **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-python/<version>` (for example `authforge-python/3.0.0`), so AuthForge can see which SDK versions are in use. It contains nothing but the SDK name and version.
 
 ## Hardware ID
 
