@@ -17,7 +17,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import warnings
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -341,6 +341,15 @@ def _ok_response(raw: bytes):
     return side_effect
 
 
+def _seed_session_clock(client: AuthForgeClient, left: float, lifetime: float = 3600.0) -> None:
+    """Make the client's stored online session have ``left`` of its
+    ``lifetime`` seconds left, by its own clocks."""
+    used = lifetime - left
+    client._session_lifetime = lifetime
+    client._session_received_wall = client._wall_now() - used
+    client._session_received_mono = client._mono_now() - used
+
+
 def _run_in_thread(target) -> None:
     """Run ``target`` on a worker thread; fail instead of hanging on a deadlock."""
     errors: list = []
@@ -362,7 +371,10 @@ def _run_in_thread(target) -> None:
 
 class HeartbeatFailureTests(unittest.TestCase):
     """Every /auth/heartbeat failure reaches on_failure with its code and
-    classification; definitive failures drop the stored session."""
+    classification; definitive failures drop the stored session.
+
+    These pin the check-in path itself, so the client runs with
+    ``auto_renew=False``; SessionRenewalTests cover what renewal adds."""
 
     DEFINITIVE = [
         ("revoked", 410),
@@ -399,8 +411,9 @@ class HeartbeatFailureTests(unittest.TestCase):
             "app-id",
             "app-secret",
             self.vectors["publicKey"],
-            heartbeat_interval=86400,
+            heartbeat_interval=600,
             online_heartbeat=True,
+            auto_renew=False,
             on_failure=lambda reason, exc: self.failures.append((reason, exc)),
         )
         validate = next(c for c in self.vectors["cases"] if c["id"] == "validate_success")
@@ -409,6 +422,7 @@ class HeartbeatFailureTests(unittest.TestCase):
         c._session_token = "session.validate.token"
         c._session_kind = "online"
         c._session_expires_in = int(time.time()) + 3600
+        _seed_session_clock(c, left=3600)
         c._raw_payload_b64 = validate["payload"]
         c._signature = validate["signature"]
         c._session_data = {"tier": "pro"}
@@ -594,7 +608,7 @@ class HeartbeatFailureTests(unittest.TestCase):
         ):
             with self.subTest(cause=cause):
                 self._fresh_client()
-                self.client._session_expires_in = int(time.time()) - 1
+                _seed_session_clock(self.client, left=-1)
                 self.assertFalse(self._tick(side_effect))
                 exc = self._only_failure()
                 self.assertEqual(exc.code, "session_expired")
@@ -623,7 +637,7 @@ class HeartbeatFailureTests(unittest.TestCase):
 
     def test_grace_period_expiry_invalidates_session(self) -> None:
         self.client.online_heartbeat = False
-        self.client._session_expires_in = int(time.time()) - 1
+        _seed_session_clock(self.client, left=-1)
         self.assertFalse(self._tick(AssertionError("grace period must not use the network")))
         exc = self._only_failure()
         self.assertEqual(exc.code, "session_expired")
@@ -656,15 +670,15 @@ class HeartbeatFailureTests(unittest.TestCase):
         self._assert_session_kept()
 
     def test_without_on_failure_definitive_failure_exits(self) -> None:
-        for label, expires_in, side_effect in (
-            ("revoked", None, _failed_response(410, "revoked")),
-            ("ttl-promoted session_expired", int(time.time()) - 1, urllib.error.URLError("offline")),
+        for label, expired, side_effect in (
+            ("revoked", False, _failed_response(410, "revoked")),
+            ("ttl-promoted session_expired", True, urllib.error.URLError("offline")),
         ):
             with self.subTest(case=label):
                 self._fresh_client()
                 self.client.on_failure = None
-                if expires_in is not None:
-                    self.client._session_expires_in = expires_in
+                if expired:
+                    _seed_session_clock(self.client, left=-1)
                 stderr = io.StringIO()
                 with patch("authforge.os._exit") as exit_mock, patch("authforge.sys.stderr", stderr):
                     self.assertFalse(self._tick(side_effect))
@@ -1637,12 +1651,24 @@ class HwidV2Tests(unittest.TestCase):
 _OMIT = object()
 
 
+def _iso_ms(seconds: float) -> str:
+    """Unix seconds as ISO 8601 UTC with milliseconds, as the server writes it."""
+    moment = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
 class _FakeAuthServer:
     """In-process stand-in for the AuthForge API, used as the urlopen side effect.
 
     Signs the two success payload shapes the real server sends:
-    /auth/validate echoes the request's ``hwid`` and ``licenseKey`` and carries
-    the variables when there are any; /auth/heartbeat carries none of the four.
+    /auth/validate and /auth/renew echo the request's ``hwid`` and
+    ``licenseKey`` and carry the variables when there are any; /auth/heartbeat
+    carries none of the four.
+
+    ``scripted[path]`` lists answers used, in order, before the default one: an
+    exception to raise (for example ``_http_error(...)``) or a callable taking
+    the request and returning the urlopen result. With ``clock`` set, sessions
+    are stamped with that clock and last ``lifetime`` seconds.
     """
 
     def __init__(self) -> None:
@@ -1658,16 +1684,29 @@ class _FakeAuthServer:
         # Applied on top of the payload before signing; _OMIT drops a field.
         self.validate_overrides: dict = {}
         self.heartbeat_overrides: dict = {}
+        self.renew_overrides: dict = {}
+        self.scripted: dict = {}
+        self.clock = None
+        self.lifetime = 3600
         self._issued = 0
 
     def paths(self) -> list:
         return [urllib.parse.urlsplit(r.full_url).path for r in self.requests]
 
+    def bodies(self) -> list:
+        return [json.loads(r.data.decode("utf-8")) for r in self.requests]
+
     def __call__(self, request, *_args, **_kwargs):
         self.requests.append(request)
         body = json.loads(request.data.decode("utf-8"))
         path = urllib.parse.urlsplit(request.full_url).path
-        if path == "/auth/validate":
+        queue = self.scripted.get(path)
+        if queue:
+            answer = queue.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer(request)
+        if path in ("/auth/validate", "/auth/renew"):
             payload = self._session_fields(body)
             payload["requestId"] = f"req-{self._issued}"
             payload["hwid"] = body["hwid"]
@@ -1676,7 +1715,8 @@ class _FakeAuthServer:
                 payload["appVariables"] = self.app_variables
             if self.license_variables:
                 payload["licenseVariables"] = self.license_variables
-            return self._signed(payload, self.validate_overrides)
+            overrides = self.validate_overrides if path == "/auth/validate" else self.renew_overrides
+            return self._signed(payload, overrides)
         if path == "/auth/heartbeat":
             return self._signed(self._session_fields(body), self.heartbeat_overrides)
         if path == "/auth/selfban":
@@ -1685,13 +1725,19 @@ class _FakeAuthServer:
 
     def _session_fields(self, body: dict) -> dict:
         self._issued += 1
-        expires = int(time.time()) + 3600
+        if self.clock is None:
+            expires = int(time.time()) + 3600
+            timestamp = "2026-12-01T00:00:00.000Z"
+        else:
+            now = self.clock()
+            expires = int(now) + self.lifetime
+            timestamp = _iso_ms(now)
         token_body = base64.urlsafe_b64encode(
             json.dumps({"appId": body["appId"], "exp": expires, "n": self._issued}).encode("utf-8")
         ).decode("ascii").rstrip("=")
         return {
             "sessionToken": f"{token_body}.sig",
-            "timestamp": "2026-12-01T00:00:00.000Z",
+            "timestamp": timestamp,
             "expiresIn": expires,
             "licenseExpiresAt": None,
             "maxHwidSlots": 1,
@@ -1871,6 +1917,397 @@ class ResponseBindingTests(_FakeServerTestCase):
         self.assertNotIn("hwid", client.get_session_data())
         self.assertTrue(client.is_authenticated())
         self.assertEqual(self.failures, [])
+
+
+def _failed_http(status: int, code: str) -> urllib.error.HTTPError:
+    return _http_error(status, json.dumps({"status": "failed", "error": code}).encode("utf-8"))
+
+
+class SessionRenewalTests(_FakeServerTestCase):
+    """auto_renew (on by default): a default-mode session is refreshed by one
+    check-in near its end and renewed with /auth/renew once it has run out;
+    online check-ins renew when answered session_expired. Lifetimes come from
+    the signed payload and are measured on both local clocks, driven here by
+    hand; ticks are run by hand too (no background thread)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sleep = _patch_sdk_sleep(self)
+        self.clock = {"wall": 1_900_000_000.0, "mono": 1_000.0, "server": 1_900_000_000.0}
+        self.server.clock = lambda: self.clock["server"]
+
+    def _client(self, **overrides) -> AuthForgeClient:
+        overrides.setdefault("heartbeat_interval", 60)
+        client = self._make_client(**overrides)
+        client._wall_clock = lambda: self.clock["wall"]
+        client._monotonic_clock = lambda: self.clock["mono"]
+        client._start_heartbeat_once = lambda: None
+        return client
+
+    def _advance(self, seconds: float, *, wall=None, mono=None) -> None:
+        self.clock["wall"] += seconds if wall is None else wall
+        self.clock["mono"] += seconds if mono is None else mono
+        self.clock["server"] += seconds
+
+    def _codes(self) -> list:
+        return [(reason, getattr(exc, "code", exc)) for reason, exc in self.failures]
+
+    # Lifetime and clocks -------------------------------------------------
+
+    def test_the_lifetime_comes_from_the_signed_payload(self) -> None:
+        # The local clock is a day ahead of the server's: the session still
+        # lasts its full hour from receipt.
+        self.clock["wall"] += 86400
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3599)
+        self.assertTrue(client.is_authenticated())
+        self._advance(1)
+        self.assertFalse(client.is_authenticated())
+        self.assertEqual(self.failures, [], "is_authenticated() reports nothing")
+
+    def test_setting_the_wall_clock_back_does_not_stretch_the_session(self) -> None:
+        client = self._client(auto_renew=False)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3000, wall=-86400)
+        self.assertTrue(client.is_authenticated())
+        self._advance(600, wall=0)
+        self.assertFalse(client.is_authenticated())
+
+    def test_sleep_counts_through_the_wall_clock(self) -> None:
+        client = self._client(auto_renew=False)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600, mono=0)
+        self.assertFalse(client.is_authenticated())
+
+    def test_a_login_with_no_lifetime_left_is_refused(self) -> None:
+        self.server.lifetime = 0
+        client = self._client()
+        self.assertFalse(client.login(self.LICENSE_KEY))
+        self.assertEqual(self._codes(), [("login_failed", "session_expired")])
+        self.assertFalse(client.is_authenticated())
+        self.assertEqual(client.validate_license(self.LICENSE_KEY)["code"], "session_expired")
+
+    def test_the_license_expiry_shortens_the_session(self) -> None:
+        self.server.validate_overrides = {"licenseExpiresAt": _iso_ms(self.clock["server"] + 600)}
+        client = self._client(auto_renew=False)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(599)
+        self.assertTrue(client.is_authenticated())
+        self._advance(1)
+        self.assertFalse(client.is_authenticated())
+
+    def test_without_a_signed_timestamp_the_local_wall_clock_stands_in(self) -> None:
+        self.server.validate_overrides = {"timestamp": _OMIT}
+        self.clock["wall"] += 100  # the session then has 3500 s left by this clock
+        client = self._client(auto_renew=False)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3499)
+        self.assertTrue(client.is_authenticated())
+        self._advance(1)
+        self.assertFalse(client.is_authenticated())
+
+    def test_a_numeric_timestamp_is_unix_seconds(self) -> None:
+        self.server.validate_overrides = {"timestamp": self.clock["server"]}
+        self.clock["wall"] += 86400
+        client = self._client(auto_renew=False)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3599)
+        self.assertTrue(client.is_authenticated())
+
+    def test_an_offline_file_session_ends_at_its_expires_at(self) -> None:
+        vectors = _load_offline_vectors()
+        good = next(c for c in vectors["cases"] if c["name"] == "good_bound")
+        expires = _iso(good["payload"]["expiresAt"]).timestamp()
+        result = verify_license_file(
+            good["file"], good["appId"], good["publicKey"], good["hwid"], now=expires - 60
+        )
+        self.assertTrue(result["ok"])
+        client = AuthForgeClient(good["appId"], None, good["publicKey"], hwid_override=good["hwid"])
+        client._wall_clock = lambda: self.clock["wall"]
+        client._apply_offline_license(result)
+        self.clock["wall"] = expires - 1
+        self.assertTrue(client.is_authenticated())
+        self.clock["wall"] = expires
+        self.assertFalse(client.is_authenticated())
+
+    # Default mode --------------------------------------------------------
+
+    def test_default_mode_checks_in_once_a_fifth_of_the_session_is_left(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600 - 721)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate"])
+        self._advance(1)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
+        self.assertEqual(client.get_app_variables(), {"tier": "pro"})
+        self.assertEqual(client.get_license_variables(), {"plan": "gold"})
+        # The refreshed session has its full lifetime again.
+        self._advance(3600 - 721)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(self.failures, [])
+
+    def test_two_check_in_intervals_when_a_fifth_is_shorter(self) -> None:
+        client = self._client(heartbeat_interval=1000)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(1599)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate"])
+        self._advance(1)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
+
+    def test_a_transient_refresh_failure_is_silent_and_tried_again(self) -> None:
+        client = self._client(on_failure=None)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3000)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(500, "system_error")]
+        stderr = io.StringIO()
+        with patch("authforge.sys.stderr", stderr):
+            self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertTrue(client.is_authenticated())
+        self._advance(60)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(
+            self.server.paths(), ["/auth/validate", "/auth/heartbeat", "/auth/heartbeat"]
+        )
+        self.assertTrue(client.is_authenticated())
+
+    def test_a_refresh_answered_session_expired_renews(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3000)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.server.app_variables = {"tier": "team"}
+        self.server.license_variables = {}
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(
+            self.server.paths(), ["/auth/validate", "/auth/heartbeat", "/auth/renew"]
+        )
+        self.assertEqual(client.get_app_variables(), {"tier": "team"})
+        self.assertIsNone(client.get_license_variables())
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(self.failures, [])
+
+    def test_a_definitive_refresh_answer_ends_the_session(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3000)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(410, "revoked")]
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "revoked")])
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client.get_session_kind())
+
+    def test_an_expired_session_is_renewed_with_new_variables(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        self.assertFalse(client.is_authenticated())
+        self.server.app_variables = {"tier": "team"}
+        self.server.license_variables = {}
+        self.assertTrue(client._heartbeat_tick())
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/renew"])
+        validate_body, renew_body = self.server.bodies()
+        self.assertEqual(
+            {k: renew_body[k] for k in ("appId", "appSecret", "licenseKey", "hwid")},
+            {
+                "appId": "app-id",
+                "appSecret": "app-secret",
+                "licenseKey": self.LICENSE_KEY,
+                "hwid": client.get_hwid(),
+            },
+        )
+        self.assertNotIn("sessionToken", renew_body)
+        self.assertNotIn("ttlSeconds", renew_body)
+        self.assertNotEqual(renew_body["nonce"], validate_body["nonce"])
+        self.assertEqual(client.get_app_variables(), {"tier": "team"})
+        self.assertIsNone(client.get_license_variables())
+        self.assertEqual(self.failures, [])
+
+    def test_the_renewal_asks_for_the_configured_ttl(self) -> None:
+        client = self._client(ttl_seconds=7200)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.bodies()[-1]["ttlSeconds"], 7200)
+
+    def test_a_refused_renewal_ends_the_session_with_its_code(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        self.server.scripted["/auth/renew"] = [_failed_http(403, "hwid_mismatch")]
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "hwid_mismatch")])
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client.get_session_kind())
+        # Nothing is checked after the session ended.
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(len(self.failures), 1)
+
+    def test_a_transient_renewal_failure_after_the_lifetime_ends_the_session(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        self.server.scripted["/auth/renew"] = [_failed_http(500, "system_error")]
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "session_expired")])
+        self.assertEqual(self.failures[0][1].__cause__.code, "system_error")
+        self.assertFalse(client.is_authenticated())
+
+    def test_a_renewal_for_another_device_is_rejected(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        self.server.renew_overrides = {"hwid": "someone-elses-hwid"}
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "signature_mismatch")])
+        self.assertFalse(client.is_authenticated())
+
+    def test_a_renewal_with_no_lifetime_left_ends_the_session(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        self.server.lifetime = 0
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "session_expired")])
+
+    def test_without_auto_renew_default_mode_sends_nothing_after_login(self) -> None:
+        client = self._client(auto_renew=False)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3599)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate"])
+        self._advance(1)
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "session_expired")])
+        self.assertEqual(self.server.paths(), ["/auth/validate"])
+
+    def test_a_logout_during_the_renewal_discards_it(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        entered = threading.Event()
+        release = threading.Event()
+        answer = self.server._signed  # keep the default answer for after the wait
+
+        def blocking(request):
+            entered.set()
+            release.wait(5)
+            body = json.loads(request.data.decode("utf-8"))
+            payload = self.server._session_fields(body)
+            payload.update(hwid=body["hwid"], licenseKey=body["licenseKey"])
+            return answer(payload, {})
+
+        self.server.scripted["/auth/renew"] = [blocking]
+        results: list = []
+        worker = threading.Thread(target=lambda: results.append(client._heartbeat_tick()), daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(5))
+        client.logout()
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client.get_session_kind())
+        self.assertEqual(self.failures, [])
+
+    # Online check-ins ----------------------------------------------------
+
+    def test_online_session_expired_renews_in_the_same_tick(self) -> None:
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(
+            self.server.paths(), ["/auth/validate", "/auth/heartbeat", "/auth/renew"]
+        )
+        renewed_token = client._session_token
+        self._advance(60)
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.bodies()[-1]["sessionToken"], renewed_token)
+        self.assertEqual(self.failures, [])
+
+    def test_online_transient_renewal_failure_is_reported_and_keeps_the_session(self) -> None:
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.server.scripted["/auth/renew"] = [_failed_http(500, "system_error")]
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "system_error")])
+        self.assertTrue(client.is_authenticated())
+
+    def test_a_server_without_the_renew_route_is_transient(self) -> None:
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.server.scripted["/auth/renew"] = [_http_error(404, b'{"message":"Not Found"}')]
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "unexpected_response")])
+        self.assertTrue(client.is_authenticated())
+
+    def test_online_transient_failure_after_the_lifetime_renews(self) -> None:
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(500, "system_error")]
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(
+            self.server.paths(), ["/auth/validate", "/auth/heartbeat", "/auth/renew"]
+        )
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(self.failures, [])
+
+    def test_online_without_auto_renew_session_expired_ends_the_session(self) -> None:
+        client = self._client(online_heartbeat=True, auto_renew=False)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
+        self.assertEqual(self._codes(), [("heartbeat_failed", "session_expired")])
+
+
+class IntervalWarningTests(unittest.TestCase):
+    """A heartbeat_interval of half the session TTL or more lets sessions
+    lapse between background checks: the constructor warns once on stderr."""
+
+    KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    def _stderr_of(self, **kwargs) -> str:
+        stderr = io.StringIO()
+        with patch("authforge.sys.stderr", stderr):
+            AuthForgeClient("app-id", "app-secret", self.KEY, hwid_override="h", **kwargs)
+        return stderr.getvalue()
+
+    def test_warns_at_half_the_ttl_or_more(self) -> None:
+        for interval, ttl, shown in (
+            (43200, None, 86400),
+            (1800, 3600, 3600),
+            (1800, 60, 3600),  # the server clamps a TTL below an hour to an hour
+            (302400, 10**7, 604800),  # and one above a week to a week
+        ):
+            with self.subTest(interval=interval, ttl=ttl):
+                self.assertEqual(
+                    self._stderr_of(heartbeat_interval=interval, ttl_seconds=ttl),
+                    f"AuthForge: heartbeatInterval {interval}s is at least half the session TTL "
+                    f"{shown}s; sessions may lapse between background checks\n",
+                )
+
+    def test_quiet_below_half_the_ttl(self) -> None:
+        for interval, ttl in ((43199, None), (1799, 3600), (900, None)):
+            with self.subTest(interval=interval, ttl=ttl):
+                self.assertEqual(self._stderr_of(heartbeat_interval=interval, ttl_seconds=ttl), "")
 
 
 class SdkIdentificationTests(_FakeServerTestCase):

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -15,7 +16,19 @@ import urllib.request
 import uuid
 import warnings
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, TypedDict, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+    TypedDict,
+    Union,
+)
 
 from typing_extensions import NotRequired
 from cryptography.exceptions import InvalidSignature
@@ -28,6 +41,13 @@ PublicKeyArg = Union[str, Sequence[str]]
 DEFAULT_API_BASE_URL = "https://auth.authforge.cc"
 RATE_LIMIT_RETRY_DELAYS = (2, 5)
 NETWORK_RETRY_DELAY = 2
+# The session TTL the server uses when ttl_seconds is not set, and the range it
+# clamps a requested one to. Used here only to judge heartbeat_interval.
+_DEFAULT_SESSION_TTL = 86400
+_MIN_SESSION_TTL = 3600
+_MAX_SESSION_TTL = 604800
+
+
 class ValidateLicenseSuccess(TypedDict):
     valid: Literal[True]
     session_token: str
@@ -336,6 +356,20 @@ def _parse_iso8601_ms(value: str) -> Optional[float]:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.timestamp() * 1000.0
+
+
+def _signed_time_seconds(value: Any) -> Optional[float]:
+    """A time from a signed payload as Unix seconds: an ISO 8601 string or a
+    JSON number of seconds. ``None`` when absent or unusable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) else None
+    if isinstance(value, str) and value.strip():
+        ms = _parse_iso8601_ms(value)
+        return ms / 1000.0 if ms is not None else None
+    return None
 
 
 def _offline_payload_shape_ok(payload: Dict[str, Any]) -> bool:
@@ -746,6 +780,7 @@ class AuthForgeClient:
         hwid_override: Optional[str] = None,
         *,
         online_heartbeat: bool = False,
+        auto_renew: bool = True,
     ) -> None:
         if not app_id or not isinstance(app_id, str):
             raise ValueError("app_id must be a non-empty string")
@@ -803,6 +838,22 @@ class AuthForgeClient:
         self.ttl_seconds: Optional[int] = (
             int(ttl_seconds) if isinstance(ttl_seconds, int) and ttl_seconds > 0 else None
         )
+        # Keep the session going past its TTL: refresh it with one check-in
+        # near its end (default mode) and renew a lapsed one with
+        # POST /auth/renew. False behaves as 2.0.1 (apart from the clocks).
+        self.auto_renew = bool(auto_renew)
+        ttl = self.ttl_seconds if self.ttl_seconds is not None else _DEFAULT_SESSION_TTL
+        ttl = min(max(ttl, _MIN_SESSION_TTL), _MAX_SESSION_TTL)
+        if self.heartbeat_interval >= ttl / 2:
+            _warn(
+                f"AuthForge: heartbeatInterval {self.heartbeat_interval}s is at least half the "
+                f"session TTL {ttl}s; sessions may lapse between background checks"
+            )
+
+        # The two clocks a session's lifetime is measured with (seconds).
+        # Test seam: replace them to drive the clocks by hand.
+        self._wall_clock: Callable[[], float] = lambda: time.time()
+        self._monotonic_clock: Callable[[], float] = lambda: time.monotonic()
 
         self._lock = threading.Lock()
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -819,6 +870,13 @@ class AuthForgeClient:
         # heartbeat guard so the two modes can never be confused.
         self._session_kind: Optional[SessionKind] = None
         self._session_expires_in: Optional[int] = None
+        # An online session lasts `_session_lifetime` seconds (from its signed
+        # payload) counted from the two clock readings taken when it arrived.
+        self._session_lifetime: Optional[float] = None
+        self._session_received_wall: Optional[float] = None
+        self._session_received_mono: Optional[float] = None
+        # Offline file sessions end at the file's expiresAt (epoch ms).
+        self._offline_expires_ms: Optional[float] = None
         self._last_nonce: Optional[str] = None
         self._raw_payload_b64: Optional[str] = None
         self._signature: Optional[str] = None
@@ -1021,6 +1079,7 @@ class AuthForgeClient:
             self._session_token = None
             self._session_kind = "offline"
             self._session_expires_in = int(expires_ms / 1000) if expires_ms is not None else None
+            self._offline_expires_ms = expires_ms
             self._raw_payload_b64 = result["payload_base64"]
             self._signature = result["signature_base64"]
             self._key_id = lic["key_id"]
@@ -1222,26 +1281,40 @@ class AuthForgeClient:
     def _heartbeat_tick(self) -> bool:
         """Run one background check. Returns ``False`` when the loop must stop.
 
-        Transient failures are reported (a stderr warning when there is no
-        ``on_failure``) and the loop keeps checking in on the next interval.
-        Definitive failures drop the stored session first, so
-        neither the grace period nor ``is_authenticated()`` keeps the app
-        running on it, and ``on_failure`` may call ``login()`` again.
-        ``on_failure`` always runs with no SDK lock held.
+        Default mode re-verifies the stored session locally; with
+        ``auto_renew`` it also refreshes the session with one check-in near
+        the end of its lifetime and renews it (``POST /auth/renew``) once it
+        has run out. Online check-ins call ``/auth/heartbeat`` every time;
+        with ``auto_renew`` a ``session_expired`` answer, or a transient
+        failure after the lifetime ran out, renews instead of ending the
+        session.
+
+        Transient failures of online check-ins are reported (a stderr warning
+        when there is no ``on_failure``) and the loop keeps checking in on the
+        next interval; in default mode they are silent. Definitive failures
+        drop the stored session first, so neither the grace period nor
+        ``is_authenticated()`` keeps the app running on it, and
+        ``on_failure`` may call ``login()`` again. ``on_failure`` always runs
+        with no SDK lock held. Without an online session (logged out, ended,
+        offline file) a tick sends nothing and reports nothing.
         """
         with self._lock:
-            offline = self._session_kind == "offline"
+            live = self._authenticated and self._session_kind == "online"
             generation = self._session_generation
-        if offline:
+        if not live:
             return False
         try:
             if self.online_heartbeat:
-                self._server_heartbeat(generation)
+                error = self._online_check(generation)
             else:
-                self._grace_period_check()
+                error = self._grace_check(generation)
+        except Exception as exc:  # the checks return their failures; this is a safety net
+            error = self._as_error(exc)
+        if error is None:
             return True
-        except Exception as exc:
-            error = self._heartbeat_error(exc)
+        return self._report_background_failure(error, generation)
+
+    def _report_background_failure(self, error: AuthForgeError, generation: int) -> bool:
         with self._lock:
             # The session this check ran for was logged out or replaced
             # meanwhile: its failure is moot and must not touch the new state.
@@ -1255,27 +1328,148 @@ class AuthForgeClient:
         self._fail("heartbeat_failed", error)
         return error.transient
 
-    def _heartbeat_error(self, exc: Exception) -> AuthForgeError:
-        if isinstance(exc, AuthForgeError):
-            error = exc
-        else:
-            message = str(exc)
-            code = message.split(":", 1)[0].strip().lower()
-            if not _SERVER_ERROR_CODE_RE.fullmatch(code):
-                code = "unknown_error"
-            error = AuthForgeError(code, message)
-            error.__cause__ = exc
-        # A transient failure can't extend the session past its signed TTL.
-        if error.transient and self._local_session_expired():
-            expired = AuthForgeError("session_expired")
-            expired.__cause__ = error
-            return expired
+    def _online_check(self, generation: int) -> Optional[AuthForgeError]:
+        """One online check-in. Returns the failure to report, or ``None``."""
+        try:
+            self._server_heartbeat(generation)
+            return None
+        except Exception as exc:
+            error = self._as_error(exc)
+        if error.code == "session_expired" and self.auto_renew:
+            # An expired token, or one signed with a rotated session secret.
+            return self._renew(generation, report_transient=True)
+        if error.transient and self._session_over():
+            # A transient failure cannot extend the session past its lifetime.
+            if self.auto_renew:
+                return self._renew(generation, report_transient=True)
+            return self._session_expired_error(error)
         return error
 
-    def _local_session_expired(self) -> bool:
+    def _grace_check(self, generation: int) -> Optional[AuthForgeError]:
+        """Default mode. Returns the failure to report, or ``None``."""
+        try:
+            self._verify_stored_session()
+        except Exception as exc:
+            return self._as_error(exc)
+        timing = self._session_timing()
+        if timing is None:
+            return AuthForgeError("missing_session_expiry")
+        left, lifetime = timing
+        if left <= 0:
+            if not self.auto_renew:
+                return AuthForgeError("session_expired")
+            return self._renew(generation, report_transient=False)
+        if not self.auto_renew or left > max(lifetime / 5.0, 2.0 * self.heartbeat_interval):
+            return None
+        # Near the end of the lifetime: one check-in, at the check-in price.
+        try:
+            self._server_heartbeat(generation)
+            return None
+        except Exception as exc:
+            error = self._as_error(exc)
+        if error.code == "session_expired":
+            return self._renew(generation, report_transient=False)
+        # A definitive answer ends the session. A transient failure is not
+        # reported (default mode never reported one, and an app may treat any
+        # background failure as fatal): the next tick tries again.
+        return error if error.fatal else None
+
+    def _renew(self, generation: int, *, report_transient: bool) -> Optional[AuthForgeError]:
+        """Renew a lapsed session with ``POST /auth/renew`` (one credit, as a
+        validate; it never binds a seat). The response is checked as a login
+        response is and replaces the session and both variable maps.
+
+        Returns the failure to report, or ``None``. A definitive code ends
+        the session with it. A transient failure keeps the session while its
+        lifetime lasts (reported only when ``report_transient``) and becomes
+        ``session_expired`` once it has run out.
+        """
         with self._lock:
-            expires_in = self._session_expires_in
-        return expires_in is not None and int(time.time()) >= int(expires_in)
+            if generation != self._session_generation or self._session_kind != "online":
+                return None
+            license_key = self._license_key
+            hwid = self._hwid
+        if not license_key:
+            return self._session_expired_error(None)
+        body: Dict[str, Any] = {
+            "appId": self.app_id,
+            "appSecret": self.app_secret,
+            "licenseKey": license_key,
+            "hwid": hwid,
+            "nonce": self._generate_nonce(),
+        }
+        if self.ttl_seconds is not None:
+            body["ttlSeconds"] = self.ttl_seconds
+        try:
+            response_obj = self._post_json("/auth/renew", body)
+            if not self._is_success_status(response_obj.get("status")):
+                # Same rule as a check-in: only {"status": "failed", "error":
+                # "<code>"} is a verdict. A server without the route answers
+                # 404 with another body, which is transient.
+                raise self._heartbeat_verdict(response_obj)
+            self._apply_signed_response(
+                response_obj,
+                expected_nonce=str(body.get("nonce", "")).strip(),
+                license_key=license_key,
+                context="renew",
+                generation=generation,
+                expected_hwid=hwid,
+            )
+            return None
+        except Exception as exc:
+            error = self._as_error(exc)
+        if error.fatal:
+            return error
+        if not self._session_over():
+            return error if report_transient else None
+        return self._session_expired_error(error)
+
+    @staticmethod
+    def _as_error(exc: BaseException) -> AuthForgeError:
+        if isinstance(exc, AuthForgeError):
+            return exc
+        message = str(exc)
+        code = message.split(":", 1)[0].strip().lower()
+        if not _SERVER_ERROR_CODE_RE.fullmatch(code):
+            code = "unknown_error"
+        error = AuthForgeError(code, message)
+        error.__cause__ = exc
+        return error
+
+    @staticmethod
+    def _session_expired_error(cause: Optional[AuthForgeError]) -> AuthForgeError:
+        expired = AuthForgeError("session_expired")
+        expired.__cause__ = cause
+        return expired
+
+    def _wall_now(self) -> float:
+        return float(self._wall_clock())
+
+    def _mono_now(self) -> float:
+        return float(self._monotonic_clock())
+
+    def _session_timing_locked(self) -> Optional[Tuple[float, float]]:
+        """``(left, lifetime)`` of the online session in seconds, or ``None``.
+
+        Time since the session arrived is the larger of the monotonic and
+        the wall-clock difference: setting the clock back does not stretch a
+        session, and sleep (which a monotonic clock may skip) still counts.
+        """
+        lifetime = self._session_lifetime
+        wall0 = self._session_received_wall
+        mono0 = self._session_received_mono
+        if lifetime is None or wall0 is None or mono0 is None:
+            return None
+        elapsed = max(self._mono_now() - mono0, self._wall_now() - wall0)
+        return lifetime - elapsed, lifetime
+
+    def _session_timing(self) -> Optional[Tuple[float, float]]:
+        with self._lock:
+            return self._session_timing_locked()
+
+    def _session_over(self) -> bool:
+        timing = self._session_timing()
+        return timing is not None and timing[0] <= 0
 
     def _server_heartbeat(self, generation: Optional[int] = None) -> None:
         with self._lock:
@@ -1321,23 +1515,24 @@ class AuthForgeClient:
             f"unexpected_response: status={status!r} error={error!r}",
         )
 
-    def _grace_period_check(self) -> None:
-        # Grace period enforcement: no network calls. Re-verify the stored
-        # signed session payload and fail once the session TTL has expired.
+    def _verify_stored_session(self) -> None:
+        # No network: re-verify the stored signed session payload.
         with self._lock:
             raw_payload_b64 = self._raw_payload_b64
             signature = self._signature
-            expires_in = self._session_expires_in
         if not raw_payload_b64 or not signature:
             raise RuntimeError("missing_local_verification_state")
-
         self._verify_signature(raw_payload_b64, signature)
 
-        if expires_in is None:
+    def _grace_period_check(self) -> None:
+        """Grace period enforcement without the network: re-verify the stored
+        signed session and fail with ``session_expired`` once its lifetime is
+        over (by the clock rule of :meth:`_session_timing_locked`)."""
+        self._verify_stored_session()
+        timing = self._session_timing()
+        if timing is None:
             raise RuntimeError("missing_session_expiry")
-
-        now = int(time.time())
-        if now >= int(expires_in):
+        if timing[0] <= 0:
             raise AuthForgeError("session_expired")
 
     def _validate_and_store(self, license_key: str) -> None:
@@ -1368,6 +1563,9 @@ class AuthForgeClient:
         expected_hwid: Optional[str] = None,
         expected_license_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        # The receipt time of the session, on both clocks.
+        received_wall = self._wall_now()
+        received_mono = self._mono_now()
         status = response_obj.get("status")
         if not self._is_success_status(status):
             raise AuthForgeError(self._extract_server_error(response_obj))
@@ -1399,9 +1597,27 @@ class AuthForgeClient:
         if expires_in is None:
             raise ValueError("missing_expiresIn")
 
+        # The session's lifetime, measured on the server's clock alone, so a
+        # local clock that is wrong by a constant amount does not matter. It
+        # never runs past the license's own expiry. Without a usable signed
+        # timestamp, the local wall clock stands in for it.
+        end = float(expires_in)
+        license_expires_at = payload_json.get("licenseExpiresAt")
+        if isinstance(license_expires_at, str):
+            license_end_ms = _parse_iso8601_ms(license_expires_at)
+            if license_end_ms is not None:
+                end = min(end, license_end_ms / 1000.0)
+        issued = _signed_time_seconds(payload_json.get("timestamp"))
+        lifetime = end - (issued if issued is not None else received_wall)
+        if not lifetime > 0:
+            raise AuthForgeError("session_expired")
+
         out: Dict[str, Any] = {
             "session_token": session_token,
             "expires_in": int(expires_in),
+            "lifetime": lifetime,
+            "received_wall": received_wall,
+            "received_mono": received_mono,
             "session_data": dict(payload_json),
             "app_variables": self._extract_optional_map(payload_json.get("appVariables")),
             "license_variables": self._extract_optional_map(
@@ -1460,35 +1676,49 @@ class AuthForgeClient:
         generation: Optional[int] = None,
         expected_hwid: Optional[str] = None,
     ) -> None:
+        """Verify a signed session and store it.
+
+        ``context`` is ``"validate"`` (a login: a new session, the variables
+        replaced), ``"renew"`` (the same session renewed: the variables
+        replaced, absent meaning none) or ``"heartbeat"`` (a check-in: the
+        variables kept unless the payload resends them). ``license_key`` and
+        ``expected_hwid``, when set, must match the signed payload's. With
+        ``generation`` set, nothing is stored if the session was logged out
+        or replaced while the request was in flight.
+        """
         parsed = self._parse_validate_success(
             response_obj,
             expected_nonce,
             expected_hwid=expected_hwid,
             expected_license_key=license_key,
         )
-        _ = context
         payload_json = parsed["session_data"]
 
         with self._lock:
             if generation is not None and generation != self._session_generation:
                 return
-            is_login = license_key is not None
+            is_login = context == "validate"
             if is_login:
                 self._session_generation += 1
                 self._license_key = license_key
             self._session_token = parsed["session_token"]
             self._session_kind = "online"
             self._session_expires_in = int(parsed["expires_in"])
+            self._session_lifetime = parsed["lifetime"]
+            self._session_received_wall = parsed["received_wall"]
+            self._session_received_mono = parsed["received_mono"]
             self._last_nonce = expected_nonce
             self._raw_payload_b64 = parsed["raw_payload_b64"]
             self._signature = parsed["signature"]
             self._key_id = parsed["key_id"]
             self._session_data = dict(payload_json)
             # A check-in payload carries no variables: keep the ones login
-            # stored. A login always replaces them, also with "none".
-            if is_login or "appVariables" in payload_json:
+            # stored. A login or a renewal always replaces them, also with
+            # "none".
+            replace_variables = context != "heartbeat"
+            if replace_variables or "appVariables" in payload_json:
                 self._app_variables = parsed["app_variables"]
-            if is_login or "licenseVariables" in payload_json:
+            if replace_variables or "licenseVariables" in payload_json:
                 self._license_variables = parsed["license_variables"]
             self._authenticated = True
 
@@ -1780,6 +2010,10 @@ class AuthForgeClient:
         self._session_token = None
         self._session_kind = None
         self._session_expires_in = None
+        self._session_lifetime = None
+        self._session_received_wall = None
+        self._session_received_mono = None
+        self._offline_expires_ms = None
         self._last_nonce = None
         self._raw_payload_b64 = None
         self._signature = None
@@ -1793,14 +2027,22 @@ class AuthForgeClient:
         self._heartbeat_thread = None
 
     def is_authenticated(self) -> bool:
-        """True for an online session (:meth:`login`) or an offline one
-        (:meth:`login_from_file`)."""
+        """True for an online session (:meth:`login`) whose lifetime has not
+        run out, or an offline one (:meth:`login_from_file`) whose file has
+        not expired. Judged when called, not only at the next background
+        check; it never ends the session and never calls ``on_failure``."""
         with self._lock:
             if not self._authenticated:
                 return False
             if self._session_kind == "online":
-                return bool(self._session_token)
-            return self._session_kind == "offline"
+                if not self._session_token:
+                    return False
+                timing = self._session_timing_locked()
+                return timing is None or timing[0] > 0
+            if self._session_kind == "offline":
+                expires_ms = self._offline_expires_ms
+                return expires_ms is None or self._wall_now() * 1000.0 < expires_ms
+            return False
 
     def get_session_kind(self) -> Optional[SessionKind]:
         """``"online"`` after :meth:`login`, ``"offline"`` after
