@@ -669,10 +669,10 @@ class HeartbeatFailureTests(unittest.TestCase):
         exit_mock.assert_not_called()
         self._assert_session_kept()
 
-    def test_without_on_failure_definitive_failure_exits(self) -> None:
-        for label, expired, side_effect in (
-            ("revoked", False, _failed_response(410, "revoked")),
-            ("ttl-promoted session_expired", True, urllib.error.URLError("offline")),
+    def test_without_on_failure_definitive_failure_ends_the_session_and_says_so(self) -> None:
+        for label, expired, side_effect, code in (
+            ("revoked", False, _failed_response(410, "revoked"), "revoked"),
+            ("ttl-promoted session_expired", True, urllib.error.URLError("offline"), "session_expired"),
         ):
             with self.subTest(case=label):
                 self._fresh_client()
@@ -682,16 +682,101 @@ class HeartbeatFailureTests(unittest.TestCase):
                 stderr = io.StringIO()
                 with patch("authforge.os._exit") as exit_mock, patch("authforge.sys.stderr", stderr):
                     self.assertFalse(self._tick(side_effect))
+                exit_mock.assert_not_called()
+                self.assertEqual(stderr.getvalue(), f"AuthForge: session ended ({code})\n")
+                self._assert_invalidated()
+                last = self.client.get_last_failure()
+                self.assertEqual((last["reason"], last["code"]), ("heartbeat_failed", code))
+
+    def test_exit_on_failure_restores_the_exit_without_on_failure(self) -> None:
+        for label, expired, side_effect in (
+            ("revoked", False, _failed_response(410, "revoked")),
+            ("ttl-promoted session_expired", True, urllib.error.URLError("offline")),
+        ):
+            with self.subTest(case=label):
+                self._fresh_client()
+                self.client.on_failure = None
+                self.client.exit_on_failure = True
+                if expired:
+                    _seed_session_clock(self.client, left=-1)
+                stderr = io.StringIO()
+                with patch("authforge.os._exit") as exit_mock, patch("authforge.sys.stderr", stderr):
+                    self.assertFalse(self._tick(side_effect))
                 exit_mock.assert_called_once_with(1)
                 self.assertEqual(stderr.getvalue(), "")
                 self._assert_invalidated()
 
-    def test_without_on_failure_login_failure_exits(self) -> None:
+    def test_exit_on_failure_keeps_transient_failures_running(self) -> None:
         self.client.on_failure = None
+        self.client.exit_on_failure = True
+        stderr = io.StringIO()
+        with patch("authforge.os._exit") as exit_mock, patch("authforge.sys.stderr", stderr):
+            self.assertTrue(self._tick(_failed_response(500, "system_error")))
+        exit_mock.assert_not_called()
+        self._assert_session_kept()
+
+    def test_an_on_failure_that_raises_is_swallowed_unless_exit_on_failure(self) -> None:
+        def raising(_reason, _exc):
+            raise RuntimeError("callback bug")
+
+        for exit_on_failure in (False, True):
+            with self.subTest(exit_on_failure=exit_on_failure):
+                self._fresh_client()
+                self.client.on_failure = raising
+                self.client.exit_on_failure = exit_on_failure
+                with patch("authforge.os._exit") as exit_mock:
+                    self.assertFalse(self._tick(_failed_response(410, "revoked")))
+                    with patch("authforge.urllib.request.urlopen", side_effect=_failed_response(401, "invalid_key")):
+                        self.assertFalse(self.client.login("license-key"))
+                if exit_on_failure:
+                    self.assertEqual(exit_mock.call_count, 2)
+                else:
+                    exit_mock.assert_not_called()
+                self.assertEqual(self.client.get_last_failure()["code"], "invalid_key")
+
+    def test_without_on_failure_login_failure_returns_false_and_records_why(self) -> None:
+        self.client.on_failure = None
+        stderr = io.StringIO()
+        with patch("authforge.os._exit") as exit_mock, patch("authforge.sys.stderr", stderr):
+            with patch("authforge.urllib.request.urlopen", side_effect=_failed_response(401, "invalid_key")):
+                self.assertFalse(self.client.login("license-key"))
+        exit_mock.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "")
+        last = self.client.get_last_failure()
+        self.assertEqual(last["reason"], "login_failed")
+        self.assertEqual(last["code"], "invalid_key")
+        self.assertIsInstance(last["error"], authforge.AuthForgeError)
+
+    def test_exit_on_failure_restores_the_exit_on_a_failed_login(self) -> None:
+        self.client.on_failure = None
+        self.client.exit_on_failure = True
         with patch("authforge.os._exit") as exit_mock:
             with patch("authforge.urllib.request.urlopen", side_effect=_failed_response(401, "invalid_key")):
                 self.assertFalse(self.client.login("license-key"))
         exit_mock.assert_called_once_with(1)
+
+    def test_last_failure_is_recorded_with_a_callback_and_cleared_by_a_login(self) -> None:
+        self.assertIsNone(self.client.get_last_failure())
+        self._tick(_failed_response(500, "system_error"))
+        last = self.client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("heartbeat_failed", "system_error"))
+        self.assertIs(last["error"], self.failures[0][1])
+        # logout() keeps it; a successful login() clears it.
+        self.client.logout()
+        self.assertEqual(self.client.get_last_failure()["code"], "system_error")
+        validate = next(c for c in self.vectors["cases"] if c["id"] == "validate_success")
+        with patch.object(AuthForgeClient, "_generate_nonce", return_value="nonce-validate-001"):
+            with patch(
+                "authforge.urllib.request.urlopen",
+                side_effect=_ok_response(
+                    json.dumps(
+                        {"status": "ok", "payload": validate["payload"], "signature": validate["signature"]}
+                    ).encode("utf-8")
+                ),
+            ):
+                self.assertTrue(self.client.login("license-key"))
+        self.client.logout()
+        self.assertIsNone(self.client.get_last_failure())
 
     def test_login_network_failure_is_reported_once(self) -> None:
         for code, side_effect in (
@@ -709,8 +794,17 @@ class HeartbeatFailureTests(unittest.TestCase):
                 self.assertIsInstance(exc, authforge.AuthForgeError)
                 self.assertEqual(exc.code, code)
 
-    def test_without_on_failure_login_network_failure_exits_once(self) -> None:
+    def test_without_on_failure_login_network_failure_never_exits(self) -> None:
         self.client.on_failure = None
+        with patch("authforge.os._exit") as exit_mock:
+            with patch("authforge.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+                self.assertFalse(self.client.login("license-key"))
+        exit_mock.assert_not_called()
+        self.assertEqual(self.client.get_last_failure()["code"], "network_error")
+
+    def test_exit_on_failure_login_network_failure_exits_once(self) -> None:
+        self.client.on_failure = None
+        self.client.exit_on_failure = True
         with patch("authforge.os._exit") as exit_mock:
             with patch("authforge.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
                 self.assertFalse(self.client.login("license-key"))
@@ -1109,11 +1203,23 @@ class OfflineLicenseFileTests(unittest.TestCase):
                 self.assertFalse(client.is_authenticated())
 
     def test_login_from_file_unreadable_input_never_exits(self) -> None:
-        client, failures = self._make_client()
+        client, failures = self._make_client(exit_on_failure=True)
         with patch("authforge.os._exit", side_effect=AssertionError("must not exit")):
             self.assertFalse(client.login_from_file("garbage-not-a-path"))
         self.assertEqual(len(failures), 1)
         self.assertEqual(failures[0][0], "offline_login_failed")
+
+    def test_login_from_file_failures_are_recorded_without_a_callback(self) -> None:
+        client, _ = self._make_client(on_failure=None)
+        self.assertFalse(client.login_from_file(self.by_name["bad_signature_tampered_body"]["file"]))
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("offline_login_failed", "bad_signature"))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(client.login_from_file(str(Path(tmp) / "missing.authforge")))
+        self.assertEqual(client.get_last_failure()["code"], "read_error")
+        self.assertIsInstance(client.get_last_failure()["error"], OSError)
+        self.assertTrue(client.login_from_file(self.lifetime["file"]))
+        self.assertIsNone(client.get_last_failure())
 
     def test_login_from_file_reads_from_disk_and_verify_is_side_effect_free(self) -> None:
         client, _ = self._make_client()

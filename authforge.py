@@ -72,6 +72,18 @@ class ValidateLicenseFailure(TypedDict):
 ValidateLicenseResult = Union[ValidateLicenseSuccess, ValidateLicenseFailure]
 
 
+class LastFailure(TypedDict):
+    """The last failure the client reported (see ``get_last_failure()``)."""
+
+    # "login_failed", "heartbeat_failed" or "offline_login_failed".
+    reason: str
+    # The server's error code ("invalid_key", "revoked", ...) or an SDK code
+    # ("network_error", "session_expired", "bad_signature", ...).
+    code: str
+    # The exception on_failure received with it.
+    error: Optional[Exception]
+
+
 # ---------------------------------------------------------------------------
 # Offline license files (`.authforge`)
 #
@@ -781,6 +793,7 @@ class AuthForgeClient:
         *,
         online_heartbeat: bool = False,
         auto_renew: bool = True,
+        exit_on_failure: bool = False,
     ) -> None:
         if not app_id or not isinstance(app_id, str):
             raise ValueError("app_id must be a non-empty string")
@@ -829,6 +842,9 @@ class AuthForgeClient:
         self.heartbeat_interval = int(heartbeat_interval)
         self.api_base_url = api_base_url.rstrip("/")
         self.on_failure = on_failure
+        # 2.0.1 ended the process with os._exit(1) on a failure that had no
+        # on_failure (or whose on_failure raised). That is now opt-in.
+        self.exit_on_failure = bool(exit_on_failure)
         self.request_timeout = request_timeout
         # ttl_seconds is the grace period duration knob: how long the app
         # keeps running on the signed session without contacting AuthForge.
@@ -886,6 +902,7 @@ class AuthForgeClient:
         self._license_variables: Optional[Dict[str, Any]] = None
         self._authenticated = False
         self._offline_license: Optional[Dict[str, Any]] = None
+        self._last_failure: Optional[LastFailure] = None
         self._hwid = self._resolve_hwid(hwid_override)
         self._ed25519_public_keys: List[Ed25519PublicKey] = [
             self._load_public_key(k) for k in public_key_list
@@ -954,20 +971,24 @@ class AuthForgeClient:
         :meth:`login` is untouched.
 
         Failures are reported through ``on_failure("offline_login_failed", exc)``
-        and return ``False``; unlike :meth:`login` this never calls
-        ``os._exit`` - an unreadable file should not kill an air-gapped
-        process without a chance to show the user why.
+        and :meth:`get_last_failure` (code ``read_error`` for a file that
+        cannot be read, otherwise the verifier's code) and return ``False``;
+        this never calls ``os._exit``, even with ``exit_on_failure`` - an
+        unreadable file should not kill an air-gapped process without a
+        chance to show the user why.
         """
         try:
             text = self._read_license_file_input(path_or_text)
         except Exception as exc:
-            self._fail_soft("offline_login_failed", exc)
+            self._fail_soft("offline_login_failed", exc, code="read_error")
             return False
         result = verify_license_file(text, self.app_id, self.public_keys, self._hwid)
         if not result["ok"]:
             self._fail_soft("offline_login_failed", ValueError(result["error"]))
             return False
         self._apply_offline_license(result)
+        with self._lock:
+            self._last_failure = None
         return True
 
     def activate_offline(self, license_key: str, path: Optional[str] = None) -> bool:
@@ -1105,12 +1126,47 @@ class AuthForgeClient:
             self._offline_license = summary
             self._authenticated = True
 
-    def _fail_soft(self, reason: str, exc: Optional[Exception]) -> None:
+    def _fail_soft(self, reason: str, exc: Optional[Exception], code: Optional[str] = None) -> None:
+        self._record_failure(reason, exc, code)
         if self.on_failure is not None:
             try:
                 self.on_failure(reason, exc)
             except Exception:
                 pass
+
+    def get_last_failure(self) -> Optional[LastFailure]:
+        """The last failure this client reported, or ``None``.
+
+        A dict with ``reason`` (``login_failed``, ``heartbeat_failed`` or
+        ``offline_login_failed``), ``code`` (the server's error code or an SDK
+        code such as ``network_error`` or ``session_expired``) and ``error``
+        (the exception ``on_failure`` received). Recorded whether or not
+        ``on_failure`` is set, so a ``login()`` that returned ``False`` can say
+        why. A successful :meth:`login` or :meth:`login_from_file` clears it;
+        :meth:`logout` does not.
+        """
+        with self._lock:
+            last = self._last_failure
+        if last is None:
+            return None
+        return LastFailure(reason=last["reason"], code=last["code"], error=last["error"])
+
+    @staticmethod
+    def _failure_code(exc: Optional[BaseException]) -> str:
+        if exc is None:
+            return "unknown_error"
+        if isinstance(exc, AuthForgeError):
+            return exc.code
+        code = str(exc).split(":", 1)[0].strip().lower()
+        return code if _SERVER_ERROR_CODE_RE.fullmatch(code) else "unknown_error"
+
+    def _record_failure(
+        self, reason: str, exc: Optional[Exception], code: Optional[str] = None
+    ) -> str:
+        code = code or self._failure_code(exc)
+        with self._lock:
+            self._last_failure = {"reason": reason, "code": code, "error": exc}
+        return code
 
     def _require_app_secret(self) -> None:
         if not self.app_secret:
@@ -1119,6 +1175,10 @@ class AuthForgeClient:
             )
 
     def login(self, license_key: str) -> bool:
+        """Activate online (``POST /auth/validate``) and start the background
+        checks. Returns ``False`` on failure, reported through ``on_failure``
+        and :meth:`get_last_failure`; never ends the process unless
+        ``exit_on_failure`` is set."""
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
         self._require_app_secret()
@@ -1126,10 +1186,12 @@ class AuthForgeClient:
         try:
             self._validate_and_store(license_key)
             self._start_heartbeat_once()
-            return True
         except Exception as exc:
             self._fail("login_failed", exc)
             return False
+        with self._lock:
+            self._last_failure = None
+        return True
 
     def validate_license(self, license_key: str) -> ValidateLicenseResult:
         """Validate like :meth:`login` (same /auth/validate + signatures) without storing
@@ -1323,6 +1385,7 @@ class AuthForgeClient:
             if error.fatal:
                 self._clear_session_locked()
         if error.transient and self.on_failure is None:
+            self._record_failure("heartbeat_failed", error)
             _warn(f"AuthForge: background check failed ({error.code}); retrying next interval")
             return True
         self._fail("heartbeat_failed", error)
@@ -1989,13 +2052,24 @@ class AuthForgeClient:
         return None
 
     def _fail(self, reason: str, exc: Optional[Exception] = None) -> None:
+        """Report a login or background failure. The process keeps running
+        unless ``exit_on_failure`` is set, which restores 2.0.1: ``os._exit(1)``
+        when there is no ``on_failure`` or it raised."""
+        code = self._record_failure(reason, exc)
         if self.on_failure is not None:
             try:
                 self.on_failure(reason, exc)
                 return
             except Exception:
-                pass
-        os._exit(1)
+                if self.exit_on_failure:
+                    os._exit(1)
+                return
+        if self.exit_on_failure:
+            os._exit(1)
+        elif reason == "heartbeat_failed":
+            # The session has ended (transient failures never get here
+            # without a callback); say so once, since nobody else will.
+            _warn(f"AuthForge: session ended ({code})")
 
     def logout(self) -> None:
         """Clear the session and stop background checks. Never joins the
