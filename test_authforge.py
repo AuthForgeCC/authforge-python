@@ -180,6 +180,47 @@ class ConstructorPolicyTests(unittest.TestCase):
                 "app", "secret", self.PUBLIC_KEY, heartbeat_mode="SOMETIMES"
             )
 
+    def test_defaults_renew_and_never_exit(self) -> None:
+        client = AuthForgeClient("app", "secret", self.PUBLIC_KEY, hwid_override="h")
+        self.assertTrue(client.auto_renew)
+        self.assertFalse(client.exit_on_failure)
+        self.assertIsNone(client.get_last_failure())
+
+    def test_the_new_switches_are_keyword_only(self) -> None:
+        # Positional arguments stop at hwid_override, as in 2.0.1.
+        with self.assertRaises(TypeError):
+            AuthForgeClient(  # type: ignore[misc]
+                "app", "secret", self.PUBLIC_KEY, None, 900, DEFAULT_URL, None, 15, None, "h", True
+            )
+
+    def test_plain_http_is_refused_except_for_a_loopback_host(self) -> None:
+        for url in (
+            "http://auth.authforge.cc",
+            "HTTP://auth.example.com/",
+            "http://10.0.0.5:8080",
+            "http://127.0.0.1.nip.io",
+            "http://localhost.example.com",
+            "http://127.0.0.1@evil.example",
+        ):
+            with self.subTest(url=url):
+                with pytest.raises(ValueError, match=r"api_base_url must use https://"):
+                    AuthForgeClient("app", "secret", self.PUBLIC_KEY, api_base_url=url, hwid_override="h")
+
+    def test_https_and_loopback_http_are_accepted(self) -> None:
+        for url, kept in (
+            ("https://auth.authforge.cc/", "https://auth.authforge.cc"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+            ("http://localhost:3000", "http://localhost:3000"),
+            ("http://LOCALHOST", "http://LOCALHOST"),
+        ):
+            with self.subTest(url=url):
+                client = AuthForgeClient("app", "secret", self.PUBLIC_KEY, api_base_url=url, hwid_override="h")
+                self.assertEqual(client.api_base_url, kept)
+
+
+DEFAULT_URL = authforge.DEFAULT_API_BASE_URL
+
 
 class ValidateLicenseTests(unittest.TestCase):
     def test_validate_license_success_no_heartbeat(self) -> None:
@@ -2155,13 +2196,68 @@ class ResponseBindingTests(_FakeServerTestCase):
                 self.assertTrue(client.validate_license(self.LICENSE_KEY)["valid"])
                 self.assertEqual(self.failures, [])
 
-    def test_check_in_payload_is_not_bound(self) -> None:
+    def test_check_in_payload_without_the_fields_is_accepted(self) -> None:
         client = self._make_client(online_heartbeat=True)
         self.assertTrue(client.login(self.LICENSE_KEY))
         self.assertTrue(client._heartbeat_tick())
         self.assertNotIn("hwid", client.get_session_data())
         self.assertTrue(client.is_authenticated())
         self.assertEqual(self.failures, [])
+
+    def test_check_in_for_another_device_or_license_ends_the_session(self) -> None:
+        for field, value in (
+            ("hwid", "someone-elses-hwid"),
+            ("licenseKey", "AF-SOMEONE-ELSES"),
+            ("licenseKey", self.LICENSE_KEY.lower()),
+        ):
+            with self.subTest(field=field, value=value):
+                self.failures.clear()
+                self.server.heartbeat_overrides = {}
+                client = self._make_client(online_heartbeat=True, hwid_override="tg:42")
+                self.assertTrue(client.login(self.LICENSE_KEY))
+                self.server.heartbeat_overrides = {field: value}
+                self.assertFalse(client._heartbeat_tick())
+                self.assertEqual(len(self.failures), 1, self.failures)
+                reason, exc = self.failures[0]
+                self.assertEqual((reason, exc.code), ("heartbeat_failed", "signature_mismatch"))
+                self.assertTrue(exc.fatal)
+                self.assertFalse(client.is_authenticated())
+                self.assertIsNone(client.get_session_kind())
+                client.logout()
+
+    def test_check_in_signed_for_this_session_is_accepted(self) -> None:
+        client = self._make_client(online_heartbeat=True, hwid_override="tg:42")
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.server.heartbeat_overrides = {"hwid": "tg:42", "licenseKey": self.LICENSE_KEY}
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(client.get_session_data()["hwid"], "tg:42")
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(self.failures, [])
+
+    def test_default_mode_refresh_is_bound_too(self) -> None:
+        client = self._make_client(hwid_override="tg:42")
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        _seed_session_clock(client, left=60)
+        self.server.heartbeat_overrides = {"hwid": "someone-elses-hwid"}
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
+        self.assertEqual([(r, e.code) for r, e in self.failures], [("heartbeat_failed", "signature_mismatch")])
+
+
+class SelfBanTests(_FakeServerTestCase):
+    def test_blacklist_ip_is_off_unless_asked_for(self) -> None:
+        client = self._make_client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        client.self_ban()
+        client.self_ban(blacklist_ip=True)
+        client.logout()
+        client.self_ban(license_key=self.LICENSE_KEY)
+        client.self_ban(license_key=self.LICENSE_KEY, blacklist_ip=True)
+        bans = [body for path, body in zip(self.server.paths(), self.server.bodies()) if path == "/auth/selfban"]
+        self.assertEqual([b["blacklistIp"] for b in bans], [False, True, False, True])
+        self.assertEqual([b["blacklistHwid"] for b in bans], [True, True, True, True])
+        self.assertEqual([b["revokeLicense"] for b in bans], [True, True, False, False])
+        self.assertEqual(["sessionToken" in b for b in bans], [True, True, False, False])
 
 
 def _failed_http(status: int, code: str) -> urllib.error.HTTPError:

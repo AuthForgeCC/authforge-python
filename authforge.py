@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import warnings
@@ -828,6 +829,21 @@ def _read_windows_machine_guid(reasons: List[str]) -> Optional[str]:
     return machine_id
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _check_api_base_url(url: str) -> str:
+    """``url`` without trailing slashes. Plain ``http://`` would send the app
+    secret and license keys in clear text, so it is accepted only for a
+    loopback host (a local test server)."""
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.scheme.lower() == "http" and (parts.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            "api_base_url must use https:// (http:// is accepted only for 127.0.0.1, ::1 or localhost)"
+        )
+    return url.rstrip("/")
+
+
 def _warn(message: str) -> None:
     # sys.stderr is None under pythonw, and a closed stream must not stop check-ins.
     stream = sys.stderr
@@ -902,7 +918,7 @@ class AuthForgeClient:
         # Back-compat attribute for callers that still read heartbeat_mode.
         self.heartbeat_mode = "SERVER" if self.online_heartbeat else "LOCAL"
         self.heartbeat_interval = int(heartbeat_interval)
-        self.api_base_url = api_base_url.rstrip("/")
+        self.api_base_url = _check_api_base_url(api_base_url)
         self.on_failure = on_failure
         # 2.0.1 ended the process with os._exit(1) on a failure that had no
         # on_failure (or whose on_failure raised). That is now opt-in.
@@ -1324,8 +1340,16 @@ class AuthForgeClient:
         session_token: Optional[str] = None,
         revoke_license: bool = True,
         blacklist_hwid: bool = True,
-        blacklist_ip: bool = True,
+        blacklist_ip: bool = False,
     ) -> Dict[str, Any]:
+        """Report this device as tampering (``POST /auth/selfban``).
+
+        With a session (this client's or ``session_token``) the license can be
+        revoked too; with only a license key it cannot. ``blacklist_ip`` is
+        off by default: an IP address is often shared (an office, a school, a
+        carrier NAT), and blocking it locks out everyone behind it. Raises on
+        any failure and never calls ``on_failure``.
+        """
         resolved_session = (
             session_token.strip()
             if isinstance(session_token, str) and session_token.strip()
@@ -1610,6 +1634,7 @@ class AuthForgeClient:
         with self._lock:
             session_token = self._session_token
             hwid = self._hwid
+            license_key = self._license_key
         if not session_token:
             raise RuntimeError("missing_session_token")
 
@@ -1624,12 +1649,15 @@ class AuthForgeClient:
         if not self._is_success_status(response_obj.get("status")):
             raise self._heartbeat_verdict(response_obj)
         expected_nonce = str(body.get("nonce", "")).strip()
+        # A check-in that signs a device or license key must sign this
+        # session's (signature_mismatch otherwise, which ends the session).
         self._apply_signed_response(
             response_obj,
             expected_nonce=expected_nonce,
-            license_key=None,
+            license_key=license_key,
             context="heartbeat",
             generation=generation,
+            expected_hwid=hwid,
         )
 
     def _heartbeat_verdict(self, response_obj: Dict[str, Any]) -> AuthForgeError:
@@ -1791,9 +1819,10 @@ class AuthForgeClient:
     ) -> None:
         # A valid signature and nonce prove AuthForge answered this request,
         # not that it answered for this device and key: a proxy can rewrite
-        # both before forwarding. /auth/validate echoes them in the signed
-        # payload, so compare. Payloads without the fields (older servers,
-        # check-ins) are accepted as before.
+        # both before forwarding. /auth/validate and /auth/renew echo them in
+        # the signed payload, so compare; a check-in is compared with the
+        # session's. Payloads without the fields (older servers, check-ins
+        # today) are accepted as before.
         for field, sent in (("hwid", expected_hwid), ("licenseKey", expected_license_key)):
             received = payload_json.get(field)
             if sent is not None and isinstance(received, str) and received != sent:
