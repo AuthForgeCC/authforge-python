@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import http.client
+import http.server
 import io
 import json
 import re
@@ -2834,6 +2835,276 @@ class SdkIdentificationTests(_FakeServerTestCase):
         self.assertEqual(len(requests), 3)
         for request in requests:
             self.assertEqual(self._sdk_header(request), self.expected)
+
+
+class _ScenarioServer:
+    """The fake server of session_scenario_vectors.json: a real HTTP server
+    on 127.0.0.1 (a thread per connection, ``Connection: close``) that answers
+    each request with the next response the current step lists."""
+
+    def __init__(self, vectors: dict) -> None:
+        self.app = vectors["app"]
+        self.key_id = vectors["keyId"]
+        self._key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(vectors["signingSeed"]))
+        self.clock = float(vectors["clockStart"]["wall"])
+        self._lock = threading.Lock()
+        self._queue: list = []
+        # (path, body, sessionToken of the last success sent before it) of
+        # the current step's requests.
+        self.requests: list = []
+        self.unanswered = 0
+        self._successes = 0
+        self._last_token = None
+
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 (http.server's name)
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)  # the whole request, also for a drop
+                answer = server._answer(self.path, json.loads(raw.decode("utf-8")))
+                self.close_connection = True
+                if answer is None:
+                    return  # drop: close the connection without a response
+                status, obj = answer
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd.daemon_threads = True
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(5)
+
+    def start_step(self, responses: list) -> None:
+        with self._lock:
+            self._queue = list(responses)
+            self.requests = []
+            self.unanswered = 0
+
+    def leftover(self) -> int:
+        with self._lock:
+            return len(self._queue)
+
+    def _answer(self, path: str, body: dict):
+        with self._lock:
+            self.requests.append((path, body, self._last_token))
+            if not self._queue:
+                self.unanswered += 1
+                return 500, {"status": "failed", "error": "system_error"}
+            entry = self._queue.pop(0)
+            if entry["kind"] == "drop":
+                return None
+            if entry["kind"] == "error":
+                return entry["status"], {"status": "failed", "error": entry["error"]}
+            assert entry["kind"] == "success", entry
+            self._successes += 1
+            now = self.clock
+            expires = int(now) + int(entry["lifetimeSeconds"])
+            token_body = json.dumps(
+                {
+                    "appId": self.app["appId"],
+                    "licenseKey": self.app["licenseKey"],
+                    "hwid": body["hwid"],
+                    "exp": expires,
+                    "n": self._successes,
+                }
+            ).encode("utf-8")
+            token = base64.urlsafe_b64encode(token_body).decode("ascii").rstrip("=") + ".scenario"
+            payload = {
+                "sessionToken": token,
+                "timestamp": _iso_ms(now),
+                "expiresIn": expires,
+                "sessionExpiresAt": _iso_ms(expires),
+                "nonce": body["nonce"],
+                "requestId": f"scenario-request-{self._successes}",
+                "hwid": body["hwid"],
+                "licenseKey": self.app["licenseKey"],
+                "licenseExpiresAt": None,
+                "maxHwidSlots": 1,
+                "hwidCount": 1,
+            }
+            for name in ("appVariables", "licenseVariables"):
+                if name in entry:
+                    payload[name] = entry[name]
+            payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+            signature = base64.b64encode(self._key.sign(payload_b64.encode("utf-8"))).decode("ascii")
+            self._last_token = token
+            return 200, {"status": "success", "payload": payload_b64, "signature": signature, "keyId": self.key_id}
+
+
+class SessionScenarioTests(unittest.TestCase):
+    """The shared session scenarios (session_scenario_vectors.json, generated
+    in the Node SDK and run by every SDK), with the file's conventions: a real
+    HTTP server on 127.0.0.1, both client clocks and the server clock driven
+    by hand, background checks run synchronously, retry delays skipped."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        path = Path(__file__).resolve().parent / "session_scenario_vectors.json"
+        with path.open(encoding="utf-8") as handle:
+            cls.vectors = json.load(handle)
+
+    def setUp(self) -> None:
+        _patch_sdk_sleep(self)
+        # Talk to the local server directly, whatever proxy the machine has.
+        no_proxy = patch.object(
+            urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        )
+        no_proxy.start()
+        self.addCleanup(no_proxy.stop)
+
+    def test_the_file_is_the_version_this_harness_implements(self) -> None:
+        self.assertEqual(self.vectors["version"], 1)
+        self.assertEqual(self.vectors["algorithm"], "ed25519")
+        seed = base64.b64decode(self.vectors["signingSeed"])
+        public = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        self.assertEqual(base64.b64encode(public).decode("ascii"), self.vectors["publicKey"])
+        self.assertEqual(
+            [s["name"] for s in self.vectors["scenarios"]],
+            [
+                "default_mode_refresh_lost_response_and_renewal",
+                "online_check_ins_and_renewal",
+                "auto_renew_off_and_the_clocks",
+                "login_responses",
+            ],
+        )
+
+    def test_scenarios(self) -> None:
+        for scenario in self.vectors["scenarios"]:
+            with self.subTest(scenario=scenario["name"]):
+                self._run(scenario)
+
+    def _run(self, scenario: dict) -> None:
+        app = self.vectors["app"]
+        server = _ScenarioServer(self.vectors)
+        self.addCleanup(server.close)
+        clocks = {
+            "wall": float(self.vectors["clockStart"]["wall"]),
+            "monotonic": float(self.vectors["clockStart"]["monotonic"]),
+        }
+        failures: list = []
+        config = scenario["config"]
+        client = AuthForgeClient(
+            app["appId"],
+            app["appSecret"],
+            self.vectors["publicKey"],
+            heartbeat_interval=config["heartbeatInterval"],
+            api_base_url=server.base_url,
+            on_failure=lambda _reason, exc: failures.append(getattr(exc, "code", None)),
+            online_heartbeat=config["onlineHeartbeat"],
+            auto_renew=config["autoRenew"],
+        )
+        self.addCleanup(client.logout)
+        client._wall_clock = lambda: clocks["wall"]
+        client._monotonic_clock = lambda: clocks["monotonic"]
+        client._start_heartbeat_once = lambda: None  # the timer never fires; ticks run by hand
+
+        state = {"hwid": None, "nonces": set()}
+        for number, step in enumerate(scenario["steps"], start=1):
+            advance = step["advance"]
+            clocks["wall"] += advance["wall"]
+            clocks["monotonic"] += advance["monotonic"]
+            server.clock += advance["server"]
+            server.start_step(step["responses"])
+            failures.clear()
+
+            logged_in = None
+            if step["action"] == "login":
+                logged_in = client.login(app["licenseKey"])
+            elif step["action"] == "tick":
+                client._heartbeat_tick()
+            else:
+                self.assertEqual(step["action"], "none")
+
+            problems = self._check_step(step, client, server, failures, logged_in, state)
+            if problems:
+                self.fail(f"step {number} ({step['name']}): " + "; ".join(problems))
+
+    def _check_step(self, step, client, server, failures, logged_in, state) -> list:
+        app = self.vectors["app"]
+        expect = step["expect"]
+        problems = []
+        if server.unanswered:
+            problems.append(f"{server.unanswered} request(s) beyond the listed responses")
+        if server.leftover():
+            problems.append(f"{server.leftover()} listed response(s) not requested")
+
+        requests = server.requests
+        expected_requests = expect["requests"]
+        if [path for path, _, _ in requests] != [r["path"] for r in expected_requests]:
+            problems.append(
+                f"requests {[path for path, _, _ in requests]} != {[r['path'] for r in expected_requests]}"
+            )
+        for index, ((path, body, token_before), wanted) in enumerate(zip(requests, expected_requests)):
+            if state["hwid"] is None:
+                state["hwid"] = body.get("hwid")
+            for name, spec in wanted["fields"].items():
+                if name not in body:
+                    problems.append(f"request {index + 1} {path}: no {name}")
+                    continue
+                value = body[name]
+                if spec == "$nonce":
+                    ok = isinstance(value, str) and 8 <= len(value) <= 128 and value not in state["nonces"]
+                else:
+                    target = {
+                        "$appId": app["appId"],
+                        "$appSecret": app["appSecret"],
+                        "$licenseKey": app["licenseKey"],
+                        "$hwid": state["hwid"],
+                        "$token": token_before,
+                    }.get(spec, spec)
+                    ok = value == target
+                if not ok:
+                    problems.append(f"request {index + 1} {path}: {name}={value!r} is not {spec}")
+            for name in wanted["absent"]:
+                if name in body:
+                    problems.append(f"request {index + 1} {path}: {name} must be absent")
+            # Every nonce sent counts as seen, a dropped request's included.
+            if isinstance(body.get("nonce"), str):
+                state["nonces"].add(body["nonce"])
+
+        if "login" in expect:
+            wanted_login = expect["login"]
+            if wanted_login is True:
+                if logged_in is not True:
+                    problems.append(f"login returned {logged_in!r}, last failure {client.get_last_failure()!r}")
+            else:
+                last = client.get_last_failure()
+                if logged_in is not False or last is None or last["code"] != wanted_login["error"]:
+                    problems.append(f"login returned {logged_in!r} with last failure {last!r}, wanted {wanted_login}")
+        if client.is_authenticated() != expect["authenticated"]:
+            problems.append(f"is_authenticated() is {client.is_authenticated()}, wanted {expect['authenticated']}")
+        for name, getter in (
+            ("appVariables", client.get_app_variables),
+            ("licenseVariables", client.get_license_variables),
+        ):
+            if name in expect:
+                got = getter()
+                wanted_vars = expect[name]
+                if wanted_vars is None:
+                    if got not in (None, {}):
+                        problems.append(f"{name} {got!r}, wanted none")
+                elif got != wanted_vars:
+                    problems.append(f"{name} {got!r}, wanted {wanted_vars!r}")
+        if "failures" in expect and failures != expect["failures"]:
+            problems.append(f"failures {failures!r}, wanted {expect['failures']!r}")
+        return problems
 
 
 if __name__ == "__main__":
