@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -1786,15 +1787,27 @@ class AuthForgeClient:
             self._authenticated = True
 
     def _post_json(self, path: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """POST ``data`` as JSON and return the response object.
+
+        Every HTTP attempt carries a fresh nonce; on return ``data`` holds the
+        body of the attempt that produced the response, so the caller checks
+        the response against that attempt's nonce. When no HTTP response
+        arrived (refused, reset, closed before answering, timed out) the
+        request is sent once more after ``NETWORK_RETRY_DELAY`` seconds; then
+        it fails with ``network_error`` or ``timeout``. Any HTTP response is
+        final, except a rate limit, sent again after each of
+        ``RATE_LIMIT_RETRY_DELAYS``.
+        """
         url = f"{self.api_base_url}{path}"
         body = dict(data)
+        first_attempt = True
         rate_attempt = 0
         while True:
-            if rate_attempt > 0 and "nonce" in body:
-                body["nonce"] = self._generate_nonce()
-
-            network_attempt = 0
+            network_retried = False
             while True:
+                if not first_attempt and "nonce" in body:
+                    body["nonce"] = self._generate_nonce()
+                first_attempt = False
                 payload_bytes = json.dumps(body, separators=(",", ":")).encode("utf-8")
                 request = urllib.request.Request(
                     url=url,
@@ -1806,31 +1819,37 @@ class AuthForgeClient:
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
-                        raw_response = response.read().decode("utf-8")
-                        status_code = int(getattr(response, "status", 200))
-                    obj = self._parse_response_object(raw_response)
-                    data.clear()
-                    data.update(body)
-                    break
+                    response = urllib.request.urlopen(request, timeout=self.request_timeout)
                 except urllib.error.HTTPError as exc:
+                    # The server answered with an error status.
                     status_code = int(exc.code)
                     try:
-                        detail = exc.read().decode("utf-8")
-                        obj = self._parse_response_object(detail)
+                        obj = self._parse_response_object(exc.read())
                     except Exception:
                         raise AuthForgeError(f"http_error_{status_code}") from exc
-                    data.clear()
-                    data.update(body)
                     break
-                except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
-                    if network_attempt == 0:
-                        network_attempt += 1
+                except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                    # No HTTP response arrived. urllib wraps only errors that
+                    # happen while sending; a connection closed before the
+                    # status line (http.client.RemoteDisconnected) or a timeout
+                    # while waiting for it comes through unwrapped.
+                    if not network_retried:
+                        network_retried = True
                         time.sleep(NETWORK_RETRY_DELAY)
                         continue
-                    reason = getattr(exc, "reason", exc)
-                    code = "timeout" if isinstance(reason, (socket.timeout, TimeoutError)) else "network_error"
-                    raise AuthForgeError(code, f"url_error: {exc}") from exc
+                    raise self._transport_error(exc) from exc
+                with response as opened:
+                    status_code = int(getattr(opened, "status", 200))
+                    try:
+                        raw_response = opened.read()
+                    except (OSError, http.client.HTTPException) as exc:
+                        # The answer started but did not arrive whole. The
+                        # server may have acted on the request: not sent again.
+                        raise self._transport_error(exc) from exc
+                obj = self._parse_response_object(raw_response)
+                break
+            data.clear()
+            data.update(body)
 
             # no_credits / app_burn_cap_reached also use HTTP 429 but are not
             # worth retrying; only retry a genuine rate limit.
@@ -1844,10 +1863,20 @@ class AuthForgeClient:
                 continue
             return obj
 
-    def _parse_response_object(self, raw_response: str) -> Dict[str, Any]:
+    @staticmethod
+    def _transport_error(exc: BaseException) -> AuthForgeError:
+        """``timeout`` or ``network_error`` for a request that got no
+        (complete) HTTP response."""
+        timeouts = (socket.timeout, TimeoutError)  # distinct classes before Python 3.10
+        timed_out = isinstance(exc, timeouts) or isinstance(getattr(exc, "reason", None), timeouts)
+        return AuthForgeError("timeout" if timed_out else "network_error", f"url_error: {exc}")
+
+    def _parse_response_object(self, raw_response: Union[str, bytes]) -> Dict[str, Any]:
         try:
+            if isinstance(raw_response, bytes):
+                raw_response = raw_response.decode("utf-8")
             obj = json.loads(raw_response)
-        except json.JSONDecodeError as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise AuthForgeError("invalid_json_response") from exc
         if not isinstance(obj, dict):
             raise AuthForgeError("response_not_json_object")

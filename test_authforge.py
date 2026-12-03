@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import io
 import json
 import re
@@ -1831,13 +1832,9 @@ class _FakeAuthServer:
 
     def _session_fields(self, body: dict) -> dict:
         self._issued += 1
-        if self.clock is None:
-            expires = int(time.time()) + 3600
-            timestamp = "2026-12-01T00:00:00.000Z"
-        else:
-            now = self.clock()
-            expires = int(now) + self.lifetime
-            timestamp = _iso_ms(now)
+        now = time.time() if self.clock is None else self.clock()
+        expires = int(now) + self.lifetime
+        timestamp = _iso_ms(now)
         token_body = base64.urlsafe_b64encode(
             json.dumps({"appId": body["appId"], "exp": expires, "n": self._issued}).encode("utf-8")
         ).decode("ascii").rstrip("=")
@@ -1881,7 +1878,7 @@ class _FakeServerTestCase(unittest.TestCase):
             app_id="app-id",
             app_secret="app-secret",
             public_key=self.server.public_key,
-            heartbeat_interval=86400,
+            heartbeat_interval=600,
             api_base_url="https://auth.test",
             on_failure=lambda reason, exc: self.failures.append((reason, exc)),
         )
@@ -2382,6 +2379,131 @@ class SessionRenewalTests(_FakeServerTestCase):
         self.assertFalse(client._heartbeat_tick())
         self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
         self.assertEqual(self._codes(), [("heartbeat_failed", "session_expired")])
+
+
+class RequestAttemptTests(_FakeServerTestCase):
+    """Every HTTP attempt carries a fresh nonce and its response is checked
+    against that nonce. Only a request that got no HTTP response is sent
+    again (once); errors urllib passes through unwrapped, such as a
+    connection closed before the status line, are network failures too."""
+
+    NO_RESPONSE = (
+        ("refused", lambda: urllib.error.URLError(ConnectionRefusedError(111, "refused")), "network_error"),
+        (
+            "closed before the status line",
+            lambda: http.client.RemoteDisconnected("Remote end closed connection without response"),
+            "network_error",
+        ),
+        ("reset", lambda: ConnectionResetError(104, "reset"), "network_error"),
+        ("bad status line", lambda: http.client.BadStatusLine("garbage"), "network_error"),
+        ("timed out waiting", lambda: socket.timeout("timed out"), "timeout"),
+        ("timed out connecting", lambda: urllib.error.URLError(socket.timeout("timed out")), "timeout"),
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sleep = _patch_sdk_sleep(self)
+
+    def _nonces(self) -> list:
+        return [body["nonce"] for body in self.server.bodies()]
+
+    def test_a_request_without_a_response_is_sent_again_with_a_fresh_nonce(self) -> None:
+        for label, make_error, _code in self.NO_RESPONSE:
+            with self.subTest(case=label):
+                self.server.requests.clear()
+                self.sleep.reset_mock()
+                self.server.scripted["/auth/validate"] = [make_error()]
+                client = self._make_client()
+                self.assertTrue(client.login(self.LICENSE_KEY))
+                nonces = self._nonces()
+                self.assertEqual(len(nonces), 2)
+                self.assertNotEqual(nonces[0], nonces[1])
+                # The response was checked against the attempt that produced it.
+                self.assertEqual(client._last_nonce, nonces[1])
+                self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [2])
+                client.logout()
+        self.assertEqual(self.failures, [])
+
+    def test_a_second_attempt_without_a_response_fails_with_its_code(self) -> None:
+        for label, make_error, code in self.NO_RESPONSE:
+            with self.subTest(case=label):
+                self.server.requests.clear()
+                self.failures.clear()
+                self.server.scripted["/auth/validate"] = [make_error(), make_error()]
+                client = self._make_client()
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                self.assertEqual(len(self.server.requests), 2)
+                self.assertEqual(len(self.failures), 1)
+                reason, exc = self.failures[0]
+                self.assertEqual((reason, exc.code), ("login_failed", code))
+                self.assertTrue(exc.transient)
+                self.assertEqual(client.get_last_failure()["code"], code)
+
+    def test_rate_limit_retries_send_fresh_nonces(self) -> None:
+        def rate_limited(_request):
+            raise _failed_http(429, "rate_limited")
+
+        self.server.scripted["/auth/validate"] = [rate_limited, rate_limited]
+        client = self._make_client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        nonces = self._nonces()
+        self.assertEqual(len(nonces), 3)
+        self.assertEqual(len(set(nonces)), 3)
+        self.assertEqual(client._last_nonce, nonces[2])
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [2, 5])
+
+    def test_an_answer_for_an_earlier_attempt_is_rejected(self) -> None:
+        # A response that carries the nonce of the dropped attempt, not the
+        # one that produced it, is a replay.
+        first: list = []
+
+        def remember_and_drop(request):
+            first.append(json.loads(request.data.decode("utf-8"))["nonce"])
+            raise http.client.RemoteDisconnected("closed")
+
+        def answer_with_the_first_nonce(request):
+            body = json.loads(request.data.decode("utf-8"))
+            payload = self.server._session_fields(dict(body, nonce=first[0]))
+            payload.update(hwid=body["hwid"], licenseKey=body["licenseKey"])
+            return self.server._signed(payload, {})
+
+        self.server.scripted["/auth/validate"] = [remember_and_drop, answer_with_the_first_nonce]
+        client = self._make_client()
+        self.assertFalse(client.login(self.LICENSE_KEY))
+        self.assertEqual(client.get_last_failure()["code"], "nonce_mismatch")
+
+    def test_an_http_response_is_never_sent_again(self) -> None:
+        for status, raw in ((500, b'{"status":"failed","error":"system_error"}'), (502, b"<html>bad gateway</html>")):
+            with self.subTest(status=status):
+                self.server.requests.clear()
+                self.server.scripted["/auth/validate"] = [_http_error(status, raw)]
+                client = self._make_client()
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                self.assertEqual(len(self.server.requests), 1)
+
+    def test_a_response_cut_off_in_the_body_is_not_sent_again(self) -> None:
+        for label, error, code in (
+            ("incomplete", http.client.IncompleteRead(b"{\"sta"), "network_error"),
+            ("reset", ConnectionResetError(104, "reset"), "network_error"),
+            ("timed out", socket.timeout("timed out"), "timeout"),
+        ):
+            with self.subTest(case=label):
+                self.server.requests.clear()
+
+                def cut_off(_request, error=error):
+                    resp = MagicMock()
+                    resp.status = 200
+                    resp.read.side_effect = error
+                    cm = MagicMock()
+                    cm.__enter__.return_value = resp
+                    cm.__exit__.return_value = None
+                    return cm
+
+                self.server.scripted["/auth/validate"] = [cut_off]
+                client = self._make_client()
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                self.assertEqual(len(self.server.requests), 1)
+                self.assertEqual(client.get_last_failure()["code"], code)
 
 
 class IntervalWarningTests(unittest.TestCase):
