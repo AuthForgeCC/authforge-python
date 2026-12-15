@@ -1,6 +1,6 @@
 # AuthForge Python SDK
 
-Official Python SDK for [AuthForge](https://authforge.cc): credit-based license key authentication with Ed25519-verified responses.
+Official Python SDK for [AuthForge](https://authforge.cc): software licensing with license keys, HWID locking and Ed25519-verified responses.
 
 Uses `cryptography` for Ed25519 verification. Works on Python 3.9+.
 

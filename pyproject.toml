@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "authforge-sdk"
 version = "3.0.0"
-description = "Official Python SDK for AuthForge — credit-based license key authentication with Ed25519-verified responses."
+description = "Official Python SDK for AuthForge: software licensing with license keys, HWID locking and Ed25519-verified responses."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "AuthForge" }]
-keywords = ["authforge", "license", "licensing", "hwid", "authentication"]
+keywords = ["authforge", "license", "licensing", "hwid", "license-key", "software-licensing"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
