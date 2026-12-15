@@ -1938,6 +1938,40 @@ class HwidV2Tests(unittest.TestCase):
         self.assertEqual(first.get_hwid(), authforge.hwid_from_machine_id("test-app", machine_id))
         self.assertEqual(first.get_hwid_source(), "machine-id")
 
+    def test_reinstall_gives_the_same_hwid(self) -> None:
+        """Reinstall safety (P1-23): a reinstalled app is a fresh process, possibly
+        from a new install folder and started from another working directory. It
+        must send the same HWID, or the reinstall takes a second seat."""
+        first = self._make_client(app_id="reinstall-app")
+        second = self._make_client(app_id="reinstall-app")
+        self.assertEqual(second.get_hwid(), first.get_hwid())
+        self.assertEqual(second.get_hwid_source(), first.get_hwid_source())
+
+        # The SDK copied into another folder, as a reinstall to a new location
+        # would put it, imported in a new process whose working directory is a
+        # third folder.
+        sdk = Path(authforge.__file__).resolve()
+        with tempfile.TemporaryDirectory() as install_dir, tempfile.TemporaryDirectory() as work_dir:
+            copy = Path(install_dir) / "authforge.py"
+            copy.write_bytes(sdk.read_bytes())
+            script = (
+                "import json, sys\n"
+                f"sys.path.insert(0, {install_dir!r})\n"
+                "import authforge\n"
+                f"assert authforge.__file__ == {str(copy)!r}, authforge.__file__\n"
+                "client = authforge.AuthForgeClient(\n"
+                f"    app_id='reinstall-app', app_secret=None, public_key={self.DUMMY_KEY!r}\n"
+                ")\n"
+                "print(json.dumps({'hwid': client.get_hwid(), 'source': client.get_hwid_source()}))\n"
+            )
+            run = subprocess.run(
+                [sys.executable, "-c", script], cwd=work_dir, capture_output=True, text=True, timeout=60
+            )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(
+            json.loads(run.stdout), {"hwid": first.get_hwid(), "source": first.get_hwid_source()}
+        )
+
 
 _OMIT = object()
 
