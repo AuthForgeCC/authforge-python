@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Package
+
+- The source distribution on PyPI includes `AGENTS.md`, the reference for AI coding agents (`MANIFEST.in`). The wheel installs only `authforge.py`, as before.
+
 ## 3.0.1
 
 ### Package
