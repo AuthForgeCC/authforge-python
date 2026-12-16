@@ -19,6 +19,7 @@ Everything in this list ships in `authforge.py` today:
 - **License validation** via `POST /auth/validate`, returning a signed session payload.
 - **Ed25519 signature verification** on every `/auth/validate`, `/auth/heartbeat` and `/auth/renew` response; tampered or unsigned responses are rejected.
 - **Key rotation**: `public_key` accepts a single key, a list of keys, or a comma-separated string. The SDK trusts a signature that matches **any** key in the list, so you can roll the server-side signing key without breaking deployed clients.
+- **Update windows**: `get_updates_until()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
 - **Grace period by default**: after one successful activation, the app runs on the signed session without network calls.
 - **Session renewal** (`auto_renew`, on by default): one check-in refreshes the session near its end, and `POST /auth/renew` renews one that has run out, so long-running processes keep their license.
 - **Online check-ins** (opt-in): periodic `/auth/heartbeat` calls that pick up a revocation, an expiry or a device reset within one interval.
@@ -256,6 +257,30 @@ On any failure nothing is written to `path` (an existing file there is left as i
 | `file_write_failed` | transient | The verified file could not be written to `path`; activating again is free |
 | `invalid_key`, `revoked`, `expired`, `no_credits`, `rate_limited`, `unexpected_response`, `network_error`, ... | as everywhere else | Existing codes keep their meaning and classification |
 
+## Update windows
+
+A license can carry `updatesUntil`: the date up to which the customer is entitled to new versions. You set it when you create the license, or a commerce mapping sets it from the purchase and moves it forward on each renewal. The SDK reports the date and decides nothing from it. A license whose window has ended logs in like any other, so what an out-of-window build does is your app's choice: compare the date with the build's own date.
+
+```python
+from datetime import datetime
+
+BUILD_DATE = datetime.fromisoformat("2027-02-10T00:00:00+00:00")  # written into the app by your build
+
+if client.login(license_key):
+    updates_until = client.get_updates_until()  # ISO 8601 string, or None: the license has no window
+    if updates_until is not None:
+        window_end = datetime.fromisoformat(updates_until.replace("Z", "+00:00"))
+        if BUILD_DATE > window_end:
+            # This build is newer than the customer's update window:
+            # point them at the renewal, or at the last version they are entitled to.
+            ...
+```
+
+- `get_updates_until()` reads the latest signed payload: the login, a renewal, and every check-in. With `online_heartbeat=True` a renewed subscription reaches a running app at its next check-in.
+- `validate_license()` returns it as `updates_until` on a successful result; the key is absent when the license has no window.
+- In an offline file it is the value at the time the file was made (`get_offline_license()["updates_until"]`, also `get_updates_until()`). A later renewal reaches that machine only with a new file.
+- `None` means the license has no window, not that it has ended. The usual reading is "no limit".
+
 ## Migrating from heartbeat_mode
 
 Earlier releases required `heartbeat_mode="LOCAL"` or `"SERVER"`. The argument is now optional and deprecated; it still works but emits a `DeprecationWarning`.
@@ -303,6 +328,7 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | `logout()` | `None` | Stops background checks and clears all session/auth state |
 | `is_authenticated()` | `bool` | True while the online session has time left (by the rule in [Clocks](#session-renewal)) or the offline file has not expired. Never ends the session or calls `on_failure` |
 | `get_session_data()` | `dict \| None` | Decoded payload of the latest signed response. After an online check-in that is the check-in payload, which has no `appVariables`, `licenseVariables`, `hwid` or `licenseKey`: read variables with the two getters below |
+| `get_updates_until()` | `str \| None` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `None` when the license has none. Informational: see [Update windows](#update-windows) |
 | `get_app_variables()` | `dict \| None` | App-scoped variables map, as received at login; kept across online check-ins |
 | `get_license_variables()` | `dict \| None` | License-scoped variables map, as received at login; kept across online check-ins |
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `get_updates_until()`: the end of the license's update window (`updatesUntil`, ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file, or `None` when the license has none. `validate_license()` returns it as `updates_until` on a successful result, and `verify_license_file()` and `get_offline_license()` report it for an offline file. The SDK decides nothing from the date: a license whose window has ended logs in like any other. Needs no change in an app that does not use it.
+- The shared vectors cover it: four cases in `offline_license_vectors.json` and the `update_window` scenario in `session_scenario_vectors.json`.
+
 ### Package
 
 - The source distribution on PyPI includes `AGENTS.md`, the reference for AI coding agents (`MANIFEST.in`). The wheel installs only `authforge.py`, as before.

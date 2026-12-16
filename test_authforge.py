@@ -1102,6 +1102,53 @@ class OfflineLicenseFileTests(unittest.TestCase):
                     self.assertEqual(result["license"]["payload"], case["payload"])
                     self.assertEqual(result["payload_base64"], case["payloadBase64"])
                     self.assertEqual(result["signature_base64"], case["signatureBase64"])
+                if "expectUpdatesUntil" in case:
+                    self.assertTrue(result["ok"])
+                    if case["expectUpdatesUntil"] is None:
+                        self.assertNotIn("updates_until", result["license"])
+                    else:
+                        self.assertEqual(result["license"]["updates_until"], case["expectUpdatesUntil"])
+        # The update-window cases are there, so the checks above ran.
+        self.assertEqual(sum(1 for c in self.vectors["cases"] if "expectUpdatesUntil" in c), 5)
+
+    def test_offline_session_reports_the_files_update_window_also_one_that_has_ended(self) -> None:
+        for name in (
+            "good_updates_until",
+            "good_updates_until_ended",
+            "good_updates_until_not_a_string",
+            "good_bound",
+        ):
+            with self.subTest(case=name):
+                case = self.by_name[name]
+                wanted = case["expectUpdatesUntil"]
+                now = _iso(case["now"]).timestamp()
+                client, failures = self._make_client()
+                # The vector's clock, so the test does not stop working when
+                # the file expires.
+                client._wall_clock = lambda now=now: now
+                self.assertIsNone(client.get_updates_until())
+
+                self.assertTrue(client.verify_license_file(case["file"], now=_iso(case["now"]))["ok"])
+                # Verifying a file starts no session.
+                self.assertIsNone(client.get_updates_until())
+
+                with patch("authforge.time.time", return_value=now), patch(
+                    "authforge.urllib.request.urlopen",
+                    side_effect=AssertionError("offline files must not use the network"),
+                ):
+                    self.assertTrue(client.login_from_file(case["file"]))
+                    self.assertEqual(failures, [])
+                    self.assertTrue(client.is_authenticated())
+                self.assertEqual(client.get_updates_until(), wanted)
+                offline = client.get_offline_license()
+                assert offline is not None
+                if wanted is None:
+                    self.assertNotIn("updates_until", offline)
+                else:
+                    self.assertEqual(offline["updates_until"], wanted)
+
+                client.logout()
+                self.assertIsNone(client.get_updates_until())
 
     def test_parse_recovers_canonical_signed_string(self) -> None:
         parsed = parse_license_file(self.good["file"])
@@ -2107,6 +2154,74 @@ class _FakeServerTestCase(unittest.TestCase):
         return client
 
 
+class UpdateWindowTests(_FakeServerTestCase):
+    """``updatesUntil`` is reported from the signed payload and decides nothing."""
+
+    def test_validate_license_and_login_report_updates_until_when_signed_and_only_then(self) -> None:
+        client = self._make_client(online_heartbeat=True)
+
+        # No window on the license: the field is absent, not None.
+        plain = client.validate_license(self.LICENSE_KEY)
+        self.assertTrue(plain["valid"])
+        self.assertNotIn("updates_until", plain)
+
+        self.server.validate_overrides = {"updatesUntil": "2027-03-01T00:00:00.000Z"}
+        with_window = client.validate_license(self.LICENSE_KEY)
+        self.assertTrue(with_window["valid"])
+        self.assertEqual(with_window["updates_until"], "2027-03-01T00:00:00.000Z")
+        # validate_license starts no session, so the client itself reports nothing.
+        self.assertIsNone(client.get_updates_until())
+
+        # A window that ended long ago: the license validates and logs in as any other.
+        self.server.validate_overrides = {"updatesUntil": "2020-01-01T00:00:00.000Z"}
+        ended = client.validate_license(self.LICENSE_KEY)
+        self.assertTrue(ended["valid"])
+        self.assertEqual(ended["updates_until"], "2020-01-01T00:00:00.000Z")
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(client.get_updates_until(), "2020-01-01T00:00:00.000Z")
+
+        # A check-in is the latest signed payload: its date replaces the login's.
+        self.server.heartbeat_overrides = {"updatesUntil": "2028-03-01T00:00:00.000Z"}
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(client.get_updates_until(), "2028-03-01T00:00:00.000Z")
+        self.assertEqual(client.get_session_data()["updatesUntil"], "2028-03-01T00:00:00.000Z")
+        self.server.heartbeat_overrides = {}
+        self.assertTrue(client._heartbeat_tick())
+        self.assertIsNone(client.get_updates_until())
+        self.assertTrue(client.is_authenticated())
+        # The variables are untouched by any of this.
+        self.assertEqual(client.get_app_variables(), {"tier": "pro"})
+        self.assertEqual(client.get_license_variables(), {"plan": "gold"})
+
+        # Anything but a non-empty string is no window.
+        for bad in ("", None, 1803340800, {"date": "2027-03-01"}, True):
+            with self.subTest(bad=bad):
+                self.server.validate_overrides = {"updatesUntil": bad}
+                result = client.validate_license(self.LICENSE_KEY)
+                self.assertTrue(result["valid"])
+                self.assertNotIn("updates_until", result)
+        self.assertEqual(self.failures, [])
+
+        client.logout()
+        self.assertIsNone(client.get_updates_until())
+
+    def test_a_renewal_replaces_the_window_like_a_login(self) -> None:
+        self.server.validate_overrides = {"updatesUntil": "2027-03-01T00:00:00.000Z"}
+        self.server.renew_overrides = {"updatesUntil": "2028-03-01T00:00:00.000Z"}
+        client = self._make_client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(client.get_updates_until(), "2027-03-01T00:00:00.000Z")
+        # Past the end of the session: the next background check renews.
+        client._session_received_mono -= client._session_lifetime + 1
+        client._session_received_wall -= client._session_lifetime + 1
+        client._heartbeat_tick()
+        self.assertEqual(self.server.paths()[-1], "/auth/renew")
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(client.get_updates_until(), "2028-03-01T00:00:00.000Z")
+        self.assertEqual(self.failures, [])
+
+
 class VariablesAcrossCheckInTests(_FakeServerTestCase):
     """Variables come with login only; an online check-in must not wipe them."""
 
@@ -2971,7 +3086,7 @@ class _ScenarioServer:
                 "maxHwidSlots": 1,
                 "hwidCount": 1,
             }
-            for name in ("appVariables", "licenseVariables"):
+            for name in ("updatesUntil", "appVariables", "licenseVariables"):
                 if name in entry:
                     payload[name] = entry[name]
             payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
@@ -3015,6 +3130,7 @@ class SessionScenarioTests(unittest.TestCase):
                 "default_mode_refresh_lost_response_and_renewal",
                 "online_check_ins_and_renewal",
                 "auto_renew_off_and_the_clocks",
+                "update_window",
                 "login_responses",
             ],
         )
@@ -3136,6 +3252,13 @@ class SessionScenarioTests(unittest.TestCase):
                         problems.append(f"{name} {got!r}, wanted none")
                 elif got != wanted_vars:
                     problems.append(f"{name} {got!r}, wanted {wanted_vars!r}")
+        if "updatesUntil" in expect:
+            wanted_until = expect["updatesUntil"]
+            if client.get_updates_until() != wanted_until:
+                problems.append(f"get_updates_until() {client.get_updates_until()!r}, wanted {wanted_until!r}")
+            in_data = (client.get_session_data() or {}).get("updatesUntil")
+            if in_data != wanted_until:
+                problems.append(f"session data updatesUntil {in_data!r}, wanted {wanted_until!r}")
         if "failures" in expect and failures != expect["failures"]:
             problems.append(f"failures {failures!r}, wanted {expect['failures']!r}")
         return problems

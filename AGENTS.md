@@ -123,6 +123,7 @@ The attribute `client.heartbeat_mode` still exists for back-compat and reflects 
 | `logout()` | `None` | Stops background checks and clears session state |
 | `is_authenticated()` | `bool` | True while the online session has time left (signed lifetime, measured on the monotonic and wall clocks) or the offline file has not expired; a pure query |
 | `get_session_data()` | `dict \| None` | Decoded signed payload map |
+| `get_updates_until()` | `str \| None` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `None` when the license has none. The SDK decides nothing from it |
 | `get_app_variables()` | `dict \| None` | App-scoped variables |
 | `get_license_variables()` | `dict \| None` | License-scoped variables |
 
@@ -151,6 +152,20 @@ Heartbeat failure classification (`AuthForgeError.transient` / `is_transient_err
 vars_map = client.get_license_variables() or {}
 tier = vars_map.get("tier")
 ```
+
+### Update window (paid upgrades, a year of updates; only when asked)
+
+A license can carry `updatesUntil`, the date up to which the customer gets new versions. It is signed and reported; the SDK never refuses a license because of it. Gate on it only when the user asks for paid upgrades or an update window, and compare it with a build date the build writes into the app, never with the current time:
+
+```python
+updates_until = client.get_updates_until()  # after login(), login_from_file() or activate_offline()
+if updates_until is not None:
+    window_end = datetime.fromisoformat(updates_until.replace("Z", "+00:00"))
+    if BUILD_DATE > window_end:  # BUILD_DATE: a timezone-aware datetime
+        ...  # this build is outside the customer's update window
+```
+
+`None` means the license has no window (do not treat it as ended). `validate_license()` returns the same value as `updates_until` on a successful result.
 
 ### Graceful shutdown
 

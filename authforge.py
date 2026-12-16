@@ -60,6 +60,10 @@ class ValidateLicenseSuccess(TypedDict):
     key_id: Optional[str]
     session_expires_at: NotRequired[str]
     license_expires_at: NotRequired[Optional[str]]
+    # ISO 8601 end of the license's update window; absent when the license
+    # has none. Compare it with your build's date. The SDK decides nothing
+    # from it.
+    updates_until: NotRequired[str]
     max_hwid_slots: NotRequired[int]
     hwid_count: NotRequired[int]
     license_label: NotRequired[str]
@@ -146,6 +150,9 @@ class OfflineLicense(TypedDict):
     hwid_policy: Dict[str, Any]
     label: NotRequired[str]
     license_expires_at: NotRequired[Optional[str]]
+    # ISO 8601 end of the license's update window when the file was made;
+    # absent when it had none.
+    updates_until: NotRequired[str]
     license_variables: Optional[Dict[str, Any]]
     app_variables: Optional[Dict[str, Any]]
     payload: Dict[str, Any]
@@ -358,6 +365,20 @@ def parse_license_file(text: str) -> Optional[ParsedLicenseFile]:
     }
 
 
+def _updates_until_from(payload: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The ``updatesUntil`` of a signed payload (a login, renewal or check-in
+    answer, or an offline license file): the end of the license's update
+    window as the server signed it, an ISO 8601 string. ``None`` when the
+    license has no window, which is also what a value that is not a non-empty
+    string counts as. The SDK reports it and decides nothing from it: a
+    license whose window has ended logs in like any other.
+    """
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("updatesUntil")
+    return value if isinstance(value, str) and value != "" else None
+
+
 def _parse_iso8601_ms(value: str) -> Optional[float]:
     """ISO-8601 -> epoch milliseconds (UTC). Returns None when unparseable."""
     text = value.strip()
@@ -502,6 +523,9 @@ def verify_license_file(
     if "licenseExpiresAt" in payload:
         le = payload["licenseExpiresAt"]
         license_info["license_expires_at"] = le if isinstance(le, str) else None
+    updates_until = _updates_until_from(payload)
+    if updates_until is not None:
+        license_info["updates_until"] = updates_until
     return {
         "ok": True,
         "license": license_info,
@@ -1207,6 +1231,8 @@ class AuthForgeClient:
                 summary["label"] = lic["label"]
             if "license_expires_at" in lic:
                 summary["license_expires_at"] = lic["license_expires_at"]
+            if "updates_until" in lic:
+                summary["updates_until"] = lic["updates_until"]
             if replay is not None:
                 # Only set by activate_offline(): True when the server returned
                 # the file this machine already had (free).
@@ -1318,6 +1344,8 @@ class AuthForgeClient:
                 result["session_expires_at"] = parsed["session_expires_at"]
             if "license_expires_at" in parsed:
                 result["license_expires_at"] = parsed["license_expires_at"]
+            if "updates_until" in parsed:
+                result["updates_until"] = parsed["updates_until"]
             if "max_hwid_slots" in parsed:
                 result["max_hwid_slots"] = parsed["max_hwid_slots"]
             if "hwid_count" in parsed:
@@ -1796,6 +1824,9 @@ class AuthForgeClient:
         if "licenseExpiresAt" in payload_json:
             le = payload_json["licenseExpiresAt"]
             out["license_expires_at"] = le if isinstance(le, str) else None
+        updates_until = _updates_until_from(payload_json)
+        if updates_until is not None:
+            out["updates_until"] = updates_until
         if "maxHwidSlots" in payload_json:
             try:
                 out["max_hwid_slots"] = int(payload_json["maxHwidSlots"])
@@ -2266,6 +2297,20 @@ class AuthForgeClient:
     def get_session_data(self) -> Optional[Dict[str, Any]]:
         with self._lock:
             return dict(self._session_data) if self._session_data is not None else None
+
+    def get_updates_until(self) -> Optional[str]:
+        """The end of the license's update window (ISO 8601), or ``None``.
+
+        ``None`` when the license has no window or the client holds no
+        session. It comes from the latest signed payload: a login, a renewal,
+        a check-in (so it follows a renewal of the customer's subscription
+        while the app runs with online check-ins), or the offline file, where
+        it is the value at the time the file was made. The SDK decides nothing
+        from it: a license whose window has ended logs in like any other.
+        Compare it with the date of your build.
+        """
+        with self._lock:
+            return _updates_until_from(self._session_data)
 
     def get_app_variables(self) -> Optional[Dict[str, Any]]:
         with self._lock:
