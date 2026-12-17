@@ -2894,6 +2894,361 @@ class RequestAttemptTests(_FakeServerTestCase):
                 self.assertEqual(client.get_last_failure()["code"], code)
 
 
+class RateLimitExplanationTests(_FakeServerTestCase):
+    """A ``rate_limited`` answer that names the limit, its size and the wait
+    is reported with that explanation in the message. The code stays
+    ``rate_limited``, the failure stays transient and the retries stay as
+    they are (after 2 s, then 5 s): the answer is not signed, so nothing
+    waits on its ``retryAfter`` and none of its text is copied."""
+
+    LICENSE = {"limit": "license", "limitPerMinute": 20, "retryAfter": 37}
+    LICENSE_MESSAGE = (
+        "rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds"
+    )
+    LIMIT_ONLY = "rate_limited: this license was checked more than 20 times in the last minute"
+    RETRY_ONLY = "rate_limited: retry in 37 seconds"
+
+    # The examples of the contract, character for character.
+    EXPLAINED = (
+        (LICENSE, LICENSE_MESSAGE),
+        (
+            {"limit": "seat", "limitPerMinute": 20, "retryAfter": 1},
+            "rate_limited: this device checked this license more than 20 times in the last minute; retry in 1 second",
+        ),
+        (
+            {"limit": "device", "limitPerMinute": 6, "retryAfter": 60},
+            "rate_limited: this device checked this license more than 6 times in the last minute; retry in 60 seconds",
+        ),
+        (
+            {"limit": "shared_license", "limitPerMinute": 300, "retryAfter": 12},
+            "rate_limited: this license was checked more than 300 times in the last minute"
+            " across all its devices; retry in 12 seconds",
+        ),
+        (
+            {"limit": "ip", "limitPerMinute": 30, "retryAfter": 5},
+            "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 seconds",
+        ),
+        # The ends of both ranges, and whole numbers written with a fraction part.
+        (
+            {"limit": "ip", "limitPerMinute": 1, "retryAfter": 1},
+            "rate_limited: this IP address sent more than 1 requests in the last minute; retry in 1 second",
+        ),
+        (
+            {"limit": "ip", "limitPerMinute": 100000, "retryAfter": 60},
+            "rate_limited: this IP address sent more than 100000 requests in the last minute; retry in 60 seconds",
+        ),
+        ({"limit": "license", "limitPerMinute": 20.0, "retryAfter": 37.0}, LICENSE_MESSAGE),
+    )
+    # A retryAfter that does not count leaves the limit part alone.
+    NO_RETRY_PART = (_OMIT, 61, 0, 3600, -37, "37", 37.5, True, None, [37], {"seconds": 37})
+    # A limit or limitPerMinute that does not count leaves the retry part alone.
+    NO_LIMIT_PART = (
+        {"limit": "galaxy", "limitPerMinute": 20},
+        {"limit": "License", "limitPerMinute": 20},
+        {"limit": " license", "limitPerMinute": 20},
+        {"limit": "", "limitPerMinute": 20},
+        {"limit": 7, "limitPerMinute": 20},
+        {"limit": True, "limitPerMinute": 20},
+        {"limit": None, "limitPerMinute": 20},
+        {"limit": ["license"], "limitPerMinute": 20},
+        {"limit": {"license": 1}, "limitPerMinute": 20},
+        {"limitPerMinute": 20},
+        {"limit": "license"},
+        {"limit": "license", "limitPerMinute": "20"},
+        {"limit": "license", "limitPerMinute": 20.5},
+        {"limit": "license", "limitPerMinute": 0},
+        {"limit": "license", "limitPerMinute": -20},
+        {"limit": "license", "limitPerMinute": 100001},
+        {"limit": "license", "limitPerMinute": True},
+        {"limit": "license", "limitPerMinute": None},
+        {"limit": "license", "limitPerMinute": [20]},
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sleep = _patch_sdk_sleep(self)
+
+    def _client(self, **overrides) -> AuthForgeClient:
+        overrides.setdefault("hwid_override", "rate-limit-test-device")
+        return self._make_client(**overrides)
+
+    def _script(self, path: str, bodies: list) -> None:
+        """Answer the next requests to ``path`` with HTTP 429 and these
+        bodies, one each, and start counting requests, waits and failures."""
+        self.server.requests.clear()
+        self.failures.clear()
+        self.sleep.reset_mock()
+        self.server.scripted[path] = [_http_error(429, json.dumps(body).encode("utf-8")) for body in bodies]
+
+    def _refuse(self, path: str, fields: dict, *, times: int = 3) -> None:
+        """``rate_limited`` carrying ``fields``, ``times`` times; three
+        outlast the retries."""
+        self._script(path, [{"status": "failed", "error": "rate_limited", **fields}] * times)
+
+    def _only_failure(self, reason: str):
+        self.assertEqual([r for r, _ in self.failures], [reason])
+        return self.failures[0][1]
+
+    def _assert_retried_as_before(self, path: str) -> None:
+        self.assertEqual(self.server.paths(), [path] * 3)
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [2, 5])
+
+    def _assert_rate_limited(self, exc, message: str) -> None:
+        self.assertIs(type(exc), authforge.AuthForgeError)
+        self.assertEqual(exc.code, "rate_limited")
+        self.assertEqual(str(exc), message)
+        self.assertEqual(exc.args, (message,))
+        self.assertTrue(exc.transient)
+        self.assertFalse(exc.fatal)
+        self.assertTrue(authforge.is_transient_error(exc))
+
+    def _validate(self, client: AuthForgeClient, fields: dict) -> dict:
+        self._refuse("/auth/validate", fields)
+        result = client.validate_license(self.LICENSE_KEY)
+        self._assert_retried_as_before("/auth/validate")
+        self.assertEqual(self.failures, [])
+        return result
+
+    # The message ----------------------------------------------------------
+
+    def test_each_limit_has_its_message_and_the_code_stays_rate_limited(self) -> None:
+        client = self._client()
+        for fields, message in self.EXPLAINED:
+            with self.subTest(fields=fields):
+                self.assertEqual(
+                    self._validate(client, fields),
+                    {"valid": False, "code": "rate_limited", "error": message},
+                )
+
+    def test_a_retry_after_that_does_not_count_leaves_the_limit_part(self) -> None:
+        client = self._client()
+        for retry_after in self.NO_RETRY_PART:
+            with self.subTest(retry_after=retry_after):
+                fields = {"limit": "license", "limitPerMinute": 20}
+                if retry_after is not _OMIT:
+                    fields["retryAfter"] = retry_after
+                self.assertEqual(
+                    self._validate(client, fields),
+                    {"valid": False, "code": "rate_limited", "error": self.LIMIT_ONLY},
+                )
+
+    def test_a_limit_that_does_not_count_leaves_the_retry_part(self) -> None:
+        client = self._client()
+        for fields in self.NO_LIMIT_PART:
+            with self.subTest(fields=fields):
+                self.assertEqual(
+                    self._validate(client, dict(fields, retryAfter=37)),
+                    {"valid": False, "code": "rate_limited", "error": self.RETRY_ONLY},
+                )
+
+    def test_without_a_usable_field_the_failure_is_the_bare_one(self) -> None:
+        client = self._client()
+        for fields in (
+            {},
+            {"limit": "license"},
+            {"limitPerMinute": 20},
+            {"retryAfter": 61},
+            {"limit": "galaxy", "limitPerMinute": "20", "retryAfter": "37"},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(
+                    self._validate(client, fields),
+                    {"valid": False, "code": "rate_limited", "error": "rate_limited"},
+                )
+
+    def test_text_from_the_answer_never_reaches_the_failure(self) -> None:
+        for limit in ("<script>alert(1)</script>", "license; retry in 1 second", "call +1 555 0100"):
+            with self.subTest(limit=limit):
+                client = self._client()
+                fields = {"limit": limit, "limitPerMinute": 20, "retryAfter": 37, "message": limit}
+                result = self._validate(client, fields)
+                self.assertEqual(result, {"valid": False, "code": "rate_limited", "error": self.RETRY_ONLY})
+
+                self._refuse("/auth/validate", fields)
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                exc = self._only_failure("login_failed")
+                self._assert_rate_limited(exc, self.RETRY_ONLY)
+                last = client.get_last_failure()
+                for shown in (str(exc), repr(exc), repr(result), repr(last)):
+                    self.assertNotIn(limit, shown)
+                    self.assertNotIn("script", shown)
+
+    def test_the_message_comes_from_the_last_attempt(self) -> None:
+        client = self._client()
+        self._script(
+            "/auth/validate",
+            [
+                {"status": "failed", "error": "rate_limited", **fields}
+                for fields in (
+                    {"limit": "ip", "limitPerMinute": 30, "retryAfter": 5},
+                    {"limit": "seat", "limitPerMinute": 6, "retryAfter": 60},
+                    self.LICENSE,
+                )
+            ],
+        )
+        self.assertEqual(client.validate_license(self.LICENSE_KEY)["error"], self.LICENSE_MESSAGE)
+        self._assert_retried_as_before("/auth/validate")
+
+    # Every surface --------------------------------------------------------
+
+    def test_login_failure_carries_the_message(self) -> None:
+        client = self._client()
+        self._refuse("/auth/validate", self.LICENSE)
+        self.assertFalse(client.login(self.LICENSE_KEY))
+        self._assert_retried_as_before("/auth/validate")
+        exc = self._only_failure("login_failed")
+        self._assert_rate_limited(exc, self.LICENSE_MESSAGE)
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("login_failed", "rate_limited"))
+        self.assertIs(last["error"], exc)
+        self.assertFalse(client.is_authenticated())
+
+    def test_check_in_failure_carries_the_message_and_keeps_the_session(self) -> None:
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._refuse("/auth/heartbeat", self.LICENSE)
+        self.assertTrue(client._heartbeat_tick())
+        self._assert_retried_as_before("/auth/heartbeat")
+        self._assert_rate_limited(self._only_failure("heartbeat_failed"), self.LICENSE_MESSAGE)
+        self.assertEqual(client.get_last_failure()["code"], "rate_limited")
+        self.assertTrue(client.is_authenticated())
+
+    def test_check_in_warning_without_a_callback_still_prints_the_code(self) -> None:
+        client = self._client(online_heartbeat=True, on_failure=None)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._refuse("/auth/heartbeat", self.LICENSE)
+        stderr = io.StringIO()
+        with patch("authforge.sys.stderr", stderr):
+            self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(
+            stderr.getvalue(),
+            "AuthForge: background check failed (rate_limited); retrying next interval\n",
+        )
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("heartbeat_failed", "rate_limited"))
+        self._assert_rate_limited(last["error"], self.LICENSE_MESSAGE)
+        self.assertTrue(client.is_authenticated())
+
+    def test_renewal_failure_carries_the_message(self) -> None:
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._refuse("/auth/renew", self.LICENSE)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/heartbeat"] + ["/auth/renew"] * 3)
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [2, 5])
+        self._assert_rate_limited(self._only_failure("heartbeat_failed"), self.LICENSE_MESSAGE)
+        self.assertTrue(client.is_authenticated())
+
+    def test_offline_activation_raises_it_with_the_message(self) -> None:
+        client = self._client()
+        for fields, message in ((self.LICENSE, self.LICENSE_MESSAGE), ({}, "rate_limited")):
+            with self.subTest(fields=fields):
+                self._refuse("/auth/offline/activate", fields)
+                with self.assertRaises(authforge.AuthForgeError) as ctx:
+                    client.activate_offline(self.LICENSE_KEY)
+                self._assert_retried_as_before("/auth/offline/activate")
+                self._assert_rate_limited(ctx.exception, message)
+                self.assertEqual(self.failures, [])
+                self.assertIsNone(client.get_last_failure())
+
+    def test_self_ban_raises_the_same_value_error_with_the_message(self) -> None:
+        for mode in ("session", "license"):
+            for fields, message in ((self.LICENSE, self.LICENSE_MESSAGE), ({}, "rate_limited")):
+                with self.subTest(mode=mode, fields=fields):
+                    client = self._client()
+                    if mode == "session":
+                        self.assertTrue(client.login(self.LICENSE_KEY))
+                    self._refuse("/auth/selfban", fields)
+                    with self.assertRaises(ValueError) as ctx:
+                        if mode == "session":
+                            client.self_ban()
+                        else:
+                            client.self_ban(license_key=self.LICENSE_KEY)
+                    self._assert_retried_as_before("/auth/selfban")
+                    exc = ctx.exception
+                    # A plain ValueError as before: it has no code attribute,
+                    # and the code is the text before the colon.
+                    self.assertIs(type(exc), ValueError)
+                    self.assertEqual(exc.args, (message,))
+                    self.assertEqual(str(exc).split(":", 1)[0], "rate_limited")
+                    self.assertTrue(authforge.is_transient_error(exc))
+                    self.assertEqual(self.failures, [])
+                    client.logout()
+
+    # What stays as it was ---------------------------------------------------
+
+    def test_a_bare_answer_from_an_older_server_is_reported_as_before(self) -> None:
+        client = self._client()
+        self.assertEqual(
+            self._validate(client, {}),
+            {"valid": False, "code": "rate_limited", "error": "rate_limited"},
+        )
+        self._refuse("/auth/validate", {})
+        self.assertFalse(client.login(self.LICENSE_KEY))
+        self._assert_retried_as_before("/auth/validate")
+        self._assert_rate_limited(self._only_failure("login_failed"), "rate_limited")
+        self.assertEqual(client.get_last_failure()["code"], "rate_limited")
+
+    def test_a_gateway_429_without_a_code_is_reported_as_before(self) -> None:
+        # The API gateway's own 429 has no status and no error. It is retried
+        # as a rate limit and reported as before, also when it carries the
+        # three fields: they are read only under the code rate_limited.
+        for body in ({"message": "Too Many Requests"}, {"message": "Too Many Requests", **self.LICENSE}):
+            with self.subTest(body=body):
+                client = self._client(online_heartbeat=True)
+
+                self._script("/auth/validate", [body] * 3)
+                self.assertEqual(
+                    client.validate_license(self.LICENSE_KEY),
+                    {"valid": False, "code": "unknown_error", "error": "unknown_error"},
+                )
+                self._assert_retried_as_before("/auth/validate")
+
+                self._script("/auth/validate", [body] * 3)
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                self._assert_retried_as_before("/auth/validate")
+                exc = self._only_failure("login_failed")
+                self.assertEqual((exc.code, str(exc)), ("unknown_error", "unknown_error"))
+                self.assertTrue(exc.transient)
+
+                self.assertTrue(client.login(self.LICENSE_KEY))
+                self._script("/auth/heartbeat", [body] * 3)
+                self.assertTrue(client._heartbeat_tick())
+                self._assert_retried_as_before("/auth/heartbeat")
+                exc = self._only_failure("heartbeat_failed")
+                self.assertEqual(
+                    (exc.code, str(exc)),
+                    ("unexpected_response", "unexpected_response: status=None error=None"),
+                )
+                self.assertTrue(exc.transient)
+                client.logout()
+
+    def test_another_code_with_the_fields_is_reported_as_before(self) -> None:
+        client = self._client()
+        self._script("/auth/validate", [{"status": "failed", "error": "no_credits", **self.LICENSE}])
+        self.assertFalse(client.login(self.LICENSE_KEY))
+        self.assertEqual(self.server.paths(), ["/auth/validate"])
+        self.sleep.assert_not_called()
+        exc = self._only_failure("login_failed")
+        self.assertEqual((exc.code, str(exc)), ("no_credits", "no_credits"))
+
+    def test_nothing_waits_on_retry_after(self) -> None:
+        # Still three attempts with waits of 2 s and 5 s, whatever the answer says.
+        client = self._client()
+        for retry_after in (1, 37, 60, 3600):
+            with self.subTest(retry_after=retry_after):
+                self._refuse("/auth/validate", {"limit": "device", "limitPerMinute": 6, "retryAfter": retry_after})
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                self._assert_retried_as_before("/auth/validate")
+        # A limit that clears before the third attempt: the login goes through
+        # after the same two waits.
+        self._refuse("/auth/validate", {"limit": "device", "limitPerMinute": 6, "retryAfter": 60}, times=2)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._assert_retried_as_before("/auth/validate")
+        self.assertEqual(self.failures, [])
+
+
 class IntervalWarningTests(unittest.TestCase):
     """A heartbeat_interval of half the session TTL or more lets sessions
     lapse between background checks: the constructor warns once on stderr."""

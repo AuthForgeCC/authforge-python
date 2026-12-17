@@ -11,6 +11,13 @@
 
 - The source distribution on PyPI includes `AGENTS.md`, the reference for AI coding agents (`MANIFEST.in`). The wheel installs only `authforge.py`, as before.
 
+### Changed
+
+- **A `rate_limited` failure says which limit was hit and when to retry.** When the server explains the answer (`limit`, `limitPerMinute` and `retryAfter` in the response body), the message of the failure reads, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`, where it was the bare `rate_limited`. The message is `str(exc)` of the `AuthForgeError` that `on_failure` and `get_last_failure()["error"]` carry and that `activate_offline()` raises, `error` in a `validate_license()` result, and the text of the `ValueError` from `self_ban()`.
+- The code is unchanged: `exc.code`, `get_last_failure()["code"]` and `code` in a `validate_license()` result stay exactly `rate_limited`, the failure stays transient, and the stderr line of a background check prints the code only. An app that compares `str(exc)` with `rate_limited` should compare the code; a `self_ban()` `ValueError` has no code attribute, and there the code is the text before the first colon.
+- The text comes from the server's unsigned answer and is for display only. The SDK decides nothing from it and copies no text from the answer: the limit name selects one of five fixed sentences, and the two numbers are used only when they are whole numbers in range. Nothing waits on it: the retries are the same as before, after 2s and then 5s.
+- An older server, or an answer without usable fields, gives the old bare `rate_limited`.
+
 ## 3.0.1
 
 ### Package

@@ -666,7 +666,8 @@ class AuthForgeError(ValueError):
     """A failure with a machine-readable ``code``: the server's error code
     (``revoked``, ``hwid_mismatch``, ...) or an SDK code (``network_error``,
     ``timeout``, ``http_error_502``, ...). ``str(exc)`` is the human message,
-    which equals ``code`` for server errors."""
+    which equals ``code`` for server errors, except for a ``rate_limited``
+    the server explained (``rate_limited: <which limit>; retry in N seconds``)."""
 
     def __init__(self, code: str, message: Optional[str] = None) -> None:
         super().__init__(message if message is not None else code)
@@ -696,6 +697,56 @@ def is_transient_error(error: Union[str, BaseException, None]) -> bool:
     if not isinstance(code, str):
         return True
     return code not in DEFINITIVE_ERROR_CODES
+
+
+# The limit part of an explained ``rate_limited`` message, by the ``limit``
+# name in the server's answer. ``{n}`` is its validated ``limitPerMinute``.
+_RATE_LIMIT_TEXTS = {
+    "license": "this license was checked more than {n} times in the last minute",
+    "seat": "this device checked this license more than {n} times in the last minute",
+    "device": "this device checked this license more than {n} times in the last minute",
+    "shared_license": (
+        "this license was checked more than {n} times in the last minute across all its devices"
+    ),
+    "ip": "this IP address sent more than {n} requests in the last minute",
+}
+
+
+def _whole_number(value: Any, low: int, high: int) -> Optional[int]:
+    """``value`` as an int when it is a JSON number that is a whole number
+    from ``low`` to ``high``; otherwise ``None`` (a string, a fraction,
+    ``true``, ``null``, out of range)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not value.is_integer():  # also inf and nan
+        return None
+    return int(value) if low <= value <= high else None
+
+
+def _rate_limit_message(obj: Dict[str, Any]) -> str:
+    """The message of a ``rate_limited`` failure, from the answer's ``limit``,
+    ``limitPerMinute`` and ``retryAfter``.
+
+    The answer is not signed, so anyone on the network path can forge these
+    fields. They only choose the words of the message: nothing is decided
+    from them and nothing waits on ``retryAfter``. No text of the answer is
+    copied: ``limit`` selects one of the fixed texts above, and the two
+    numbers are used only when they are whole numbers in range. Without a
+    usable field (an older server, or a forged answer) the message is the
+    bare ``rate_limited``.
+    """
+    parts = []
+    limit = obj.get("limit")
+    text = _RATE_LIMIT_TEXTS.get(limit) if isinstance(limit, str) else None
+    per_minute = _whole_number(obj.get("limitPerMinute"), 1, 100000)
+    if text is not None and per_minute is not None:
+        parts.append(text.format(n=per_minute))
+    retry_after = _whole_number(obj.get("retryAfter"), 1, 60)
+    if retry_after is not None:
+        parts.append("retry in 1 second" if retry_after == 1 else f"retry in {retry_after} seconds")
+    if not parts:
+        return "rate_limited"
+    return "rate_limited: " + "; ".join(parts)
 
 
 # HWID v2: sha256("authforge-hwid-v2|" + app_id + "|" + machine_id), where machine_id is
@@ -1355,9 +1406,10 @@ class AuthForgeClient:
             return result
         except Exception as exc:
             code = str(exc)
-            # A response bound to another device or license carries a message;
-            # callers matching on the code must still see signature_mismatch.
-            if isinstance(exc, AuthForgeError) and exc.code == "signature_mismatch":
+            # A response bound to another device or license carries a message,
+            # and so does a rate limit the server explained; callers matching
+            # on the code must still see signature_mismatch / rate_limited.
+            if isinstance(exc, AuthForgeError) and exc.code in ("signature_mismatch", "rate_limited"):
                 code = exc.code
             return {"valid": False, "code": code, "error": str(exc)}
 
@@ -1415,7 +1467,7 @@ class AuthForgeClient:
             }
             response_obj = self._post_json("/auth/selfban", body)
             if not self._is_success_status(response_obj.get("status")):
-                raise ValueError(self._extract_server_error(response_obj))
+                raise ValueError(self._server_failure(response_obj)[1])
             return response_obj
 
         resolved_license = explicit_license or current_license
@@ -1436,7 +1488,7 @@ class AuthForgeClient:
         }
         response_obj = self._post_json("/auth/selfban", body)
         if not self._is_success_status(response_obj.get("status")):
-            raise ValueError(self._extract_server_error(response_obj))
+            raise ValueError(self._server_failure(response_obj)[1])
         return response_obj
 
     def _start_heartbeat_once(self) -> None:
@@ -1700,7 +1752,7 @@ class AuthForgeClient:
             and isinstance(error, str)
             and error.strip()
         ):
-            return AuthForgeError(self._extract_server_error(response_obj))
+            return AuthForgeError(*self._server_failure(response_obj))
         return AuthForgeError(
             "unexpected_response",
             f"unexpected_response: status={status!r} error={error!r}",
@@ -1759,7 +1811,7 @@ class AuthForgeClient:
         received_mono = self._mono_now()
         status = response_obj.get("status")
         if not self._is_success_status(status):
-            raise AuthForgeError(self._extract_server_error(response_obj))
+            raise AuthForgeError(*self._server_failure(response_obj))
 
         raw_payload_b64 = self._require_str(response_obj, "payload")
         signature = self._require_str(response_obj, "signature")
@@ -2215,6 +2267,13 @@ class AuthForgeClient:
         if status in KNOWN_SERVER_ERRORS:
             return status
         return "unknown_error"
+
+    def _server_failure(self, obj: Dict[str, Any]) -> Tuple[str, str]:
+        """``(code, message)`` of a refused request. The message is the code,
+        except for a ``rate_limited`` the server explained (see
+        :func:`_rate_limit_message`); the code is never taken from it."""
+        code = self._extract_server_error(obj)
+        return code, (_rate_limit_message(obj) if code == "rate_limited" else code)
 
     def _extract_optional_map(self, value: Any) -> Optional[Dict[str, Any]]:
         if isinstance(value, dict):

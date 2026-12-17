@@ -359,6 +359,8 @@ Request retries are automatic inside the internal HTTP layer, and every attempt 
 - `no_credits`, `demo_quota_exceeded` and `app_burn_cap_reached` also arrive as HTTP 429 but are never retried immediately; online check-ins try again at the next interval
 - no HTTP response at all (connection refused, reset or closed before an answer, timeout): sent once more after 2s. Any HTTP response, an error status or a response cut off in its body included, is final, since the server may already have acted on the request
 
+**A `rate_limited` failure says which limit was hit.** When the server explains the answer, the message of the failure that is reported after the retries reads, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. That message is `str(exc)` of the `AuthForgeError` that `on_failure` and `get_last_failure()["error"]` carry and that `activate_offline()` raises, `error` in a `validate_license()` result, and the text of the `ValueError` from `self_ban()`. The code stays exactly `rate_limited` in `exc.code`, in `get_last_failure()["code"]` and in `code` of a `validate_license()` result, so compare the code and show the message. The explanation comes from the server's unsigned answer and is for display only: the SDK builds it from its own fixed sentences and two range-checked numbers, decides nothing from it and does not wait on it, so the retries above are unchanged. An older server gives the bare `rate_limited`.
+
 ### Background check failures
 
 Background check failures reach `on_failure("heartbeat_failed", exc)`, where `exc` is an `AuthForgeError` (a `ValueError` subclass):
