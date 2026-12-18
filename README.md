@@ -70,7 +70,12 @@ if client.login(license_key):
     # client.is_authenticated() turns False if it ends (revoked, expired, ...).
 else:
     failure = client.get_last_failure()
-    print(f"Activation failed: {failure['code'] if failure else 'unknown error'}")
+    code = failure["code"] if failure else "unknown error"
+    print(f"Activation failed: {code}")
+    # The message, when it says more than the code: which rate limit was hit, why the request failed.
+    detail = str(failure["error"]) if failure and failure["error"] else code
+    if detail != code:
+        print(detail)
     sys.exit(1)
 ```
 
