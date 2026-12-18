@@ -583,6 +583,7 @@ def _write_file_atomic(path: str, data: bytes) -> None:
 
 KNOWN_SERVER_ERRORS = {
     "invalid_app",
+    "app_secret_required",
     "invalid_key",
     "expired",
     "revoked",
@@ -621,6 +622,7 @@ DEFINITIVE_ERROR_CODES = frozenset(
         "malformed_request",
         "app_disabled",
         "invalid_app",
+        "app_secret_required",
         "signature_mismatch",
         "offline_activation_disabled",
         "offline_activation_requires_perpetual",
@@ -661,13 +663,23 @@ TRANSIENT_ERROR_CODES = frozenset(
 )
 _SERVER_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
+# The message for ``app_secret_required``: the app requires its app secret
+# and this client sent none. Final until the client is given the secret or
+# the app's setting is changed, so the message names both.
+_APP_SECRET_REQUIRED_MESSAGE = (
+    "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
+    "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement"
+)
+
 
 class AuthForgeError(ValueError):
     """A failure with a machine-readable ``code``: the server's error code
     (``revoked``, ``hwid_mismatch``, ...) or an SDK code (``network_error``,
     ``timeout``, ``http_error_502``, ...). ``str(exc)`` is the human message,
-    which equals ``code`` for server errors, except for a ``rate_limited``
-    the server explained (``rate_limited: <which limit>; retry in N seconds``)."""
+    which equals ``code`` for server errors, with two exceptions: a
+    ``rate_limited`` the server explained (``rate_limited: <which limit>;
+    retry in N seconds``), and ``app_secret_required``, which carries what to
+    change after the code (``app_secret_required: ...``)."""
 
     def __init__(self, code: str, message: Optional[str] = None) -> None:
         super().__init__(message if message is not None else code)
@@ -950,8 +962,10 @@ class AuthForgeClient:
     ) -> None:
         if not app_id or not isinstance(app_id, str):
             raise ValueError("app_id must be a non-empty string")
-        # Empty/None is valid for offline-only clients (login_from_file).
-        # Online APIs (login, validate_license, self_ban) still require a secret.
+        # Optional. Empty/None: the client sends no app secret. That is right
+        # for an app that does not require it (the app's setting in the
+        # dashboard) and for offline-only clients (login_from_file). An app
+        # that requires it answers such a request ``app_secret_required``.
         if app_secret is None:
             app_secret = ""
         elif not isinstance(app_secret, str):
@@ -1159,8 +1173,10 @@ class AuthForgeClient:
         HWID-bound ``.authforge`` file with one online call
         (``POST /auth/offline/activate``).
 
-        Needs the App Secret (unlike air-gapped builds). The server charges the
-        app owner 2 credits for a new machine; the same machine activating
+        Sends the App Secret when the client has one; an app that requires
+        it refuses a call without it (``app_secret_required``). The server
+        charges the app owner 2 credits for a new machine; the same machine
+        activating
         again gets the identical file back for free. The returned file is
         verified locally (signature, app id, this client's HWID) before
         anything is written. When ``path`` is set the file is written there
@@ -1179,11 +1195,10 @@ class AuthForgeClient:
         """
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
-        self._require_app_secret()
         target = os.fspath(path) if path else None
         body: Dict[str, Any] = {
             "appId": self.app_id,
-            "appSecret": self.app_secret,
+            **self._app_secret_field(),
             "licenseKey": license_key,
             "hwid": self._hwid,
             "nonce": self._generate_nonce(),
@@ -1333,11 +1348,10 @@ class AuthForgeClient:
             self._last_failure = {"reason": reason, "code": code, "error": exc}
         return code
 
-    def _require_app_secret(self) -> None:
-        if not self.app_secret:
-            raise ValueError(
-                "app_secret is required for online APIs; omit it only when using login_from_file"
-            )
+    def _app_secret_field(self) -> Dict[str, str]:
+        """The ``appSecret`` field of a request body: present when the client
+        has a secret, left out entirely when it has none (never sent empty)."""
+        return {"appSecret": self.app_secret} if self.app_secret else {}
 
     def login(self, license_key: str) -> bool:
         """Activate online (``POST /auth/validate``) and start the background
@@ -1346,7 +1360,6 @@ class AuthForgeClient:
         ``exit_on_failure`` is set."""
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
-        self._require_app_secret()
 
         try:
             self._validate_and_store(license_key)
@@ -1363,11 +1376,10 @@ class AuthForgeClient:
         session state or starting the heartbeat thread."""
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
-        self._require_app_secret()
         try:
             body: Dict[str, Any] = {
                 "appId": self.app_id,
-                "appSecret": self.app_secret,
+                **self._app_secret_field(),
                 "licenseKey": license_key,
                 "hwid": self._hwid,
                 "nonce": self._generate_nonce(),
@@ -1407,9 +1419,14 @@ class AuthForgeClient:
         except Exception as exc:
             code = str(exc)
             # A response bound to another device or license carries a message,
-            # and so does a rate limit the server explained; callers matching
-            # on the code must still see signature_mismatch / rate_limited.
-            if isinstance(exc, AuthForgeError) and exc.code in ("signature_mismatch", "rate_limited"):
+            # and so do a rate limit the server explained and a missing app
+            # secret; callers matching on the code must still see
+            # signature_mismatch / rate_limited / app_secret_required.
+            if isinstance(exc, AuthForgeError) and exc.code in (
+                "signature_mismatch",
+                "rate_limited",
+                "app_secret_required",
+            ):
                 code = exc.code
             return {"valid": False, "code": code, "error": str(exc)}
 
@@ -1473,11 +1490,10 @@ class AuthForgeClient:
         resolved_license = explicit_license or current_license
         if not resolved_license:
             raise ValueError("missing_license_key")
-        self._require_app_secret()
 
         body = {
             "appId": self.app_id,
-            "appSecret": self.app_secret,
+            **self._app_secret_field(),
             "licenseKey": resolved_license,
             "hwid": hwid,
             "nonce": self._generate_nonce(),
@@ -1632,7 +1648,7 @@ class AuthForgeClient:
             return self._session_expired_error(None)
         body: Dict[str, Any] = {
             "appId": self.app_id,
-            "appSecret": self.app_secret,
+            **self._app_secret_field(),
             "licenseKey": license_key,
             "hwid": hwid,
             "nonce": self._generate_nonce(),
@@ -1781,7 +1797,7 @@ class AuthForgeClient:
     def _validate_and_store(self, license_key: str) -> None:
         body: Dict[str, Any] = {
             "appId": self.app_id,
-            "appSecret": self.app_secret,
+            **self._app_secret_field(),
             "licenseKey": license_key,
             "hwid": self._hwid,
             "nonce": self._generate_nonce(),
@@ -2271,9 +2287,13 @@ class AuthForgeClient:
     def _server_failure(self, obj: Dict[str, Any]) -> Tuple[str, str]:
         """``(code, message)`` of a refused request. The message is the code,
         except for a ``rate_limited`` the server explained (see
-        :func:`_rate_limit_message`); the code is never taken from it."""
+        :func:`_rate_limit_message`) and for ``app_secret_required``, whose
+        message also says what to change (:data:`_APP_SECRET_REQUIRED_MESSAGE`);
+        the code is never taken from it."""
         code = self._extract_server_error(obj)
-        return code, (_rate_limit_message(obj) if code == "rate_limited" else code)
+        if code == "rate_limited":
+            return code, _rate_limit_message(obj)
+        return code, (_APP_SECRET_REQUIRED_MESSAGE if code == "app_secret_required" else code)
 
     def _extract_optional_map(self, value: Any) -> Optional[Dict[str, Any]]:
         if isinstance(value, dict):

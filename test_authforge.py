@@ -46,6 +46,13 @@ def _patch_sdk_sleep(test: unittest.TestCase) -> MagicMock:
     return sdk_time.sleep
 
 
+# What every SDK says for ``app_secret_required``, character for character.
+APP_SECRET_REQUIRED_MESSAGE = (
+    "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
+    "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement"
+)
+
+
 def _load_test_vectors() -> dict:
     path = Path(__file__).resolve().parent / "test_vectors.json"
     with path.open(encoding="utf-8") as f:
@@ -896,6 +903,7 @@ class HeartbeatFailureTests(unittest.TestCase):
             "malformed_request",
             "app_disabled",
             "invalid_app",
+            "app_secret_required",
             "signature_mismatch",
             "offline_activation_disabled",
             "offline_activation_requires_perpetual",
@@ -1208,12 +1216,27 @@ class OfflineLicenseFileTests(unittest.TestCase):
         self.assertTrue(client.is_authenticated())
         self.assertEqual(failures, [])
 
-    def test_login_requires_app_secret(self) -> None:
-        client, _ = self._make_client(app_secret=None)
-        with self.assertRaises(ValueError) as ctx:
-            client.login("XXXX-XXXX-XXXX-XXXX")
-        self.assertIn("app_secret is required for online APIs", str(ctx.exception))
-        self.assertFalse(client.is_authenticated())
+    def test_a_client_without_app_secret_logs_in_from_a_file_and_an_online_login_sends_no_secret(self) -> None:
+        for secret in (None, ""):
+            with self.subTest(secret=secret):
+                client, failures = self._make_client(app_secret=secret)
+                self.assertEqual(client.app_secret, "")
+                self.assertTrue(client.login_from_file(self.lifetime["file"]))
+                client.logout()
+                posts: list = []
+
+                def fake_post(path, body, **_kwargs):
+                    posts.append((path, dict(body)))
+                    return {"status": "failed", "error": "invalid_key"}
+
+                with patch.object(client, "_post_json", side_effect=fake_post):
+                    self.assertFalse(client.login("XXXX-XXXX-XXXX-XXXX"))
+                self.assertEqual(client.get_last_failure()["code"], "invalid_key")
+                self.assertEqual(failures, [("login_failed", "invalid_key")])
+                self.assertEqual(len(posts), 1)
+                self.assertEqual(posts[0][0], "/auth/validate")
+                self.assertEqual(sorted(posts[0][1]), ["appId", "hwid", "licenseKey", "nonce"])
+                self.assertFalse(client.is_authenticated())
 
     def test_offline_self_ban_is_local_error_and_never_posts(self) -> None:
         # Closed port: any accidental network call fails loudly instead of hanging.
@@ -1629,22 +1652,52 @@ class SelfServeActivationTests(unittest.TestCase):
         assert offline is not None
         self.assertNotIn("replay", offline)
 
-    def test_missing_app_secret_fails_fast_without_a_request(self) -> None:
-        for secret in (None, ""):
+    def test_without_an_app_secret_the_request_is_sent_without_the_field(self) -> None:
+        case = self.by_name["activated_new_machine"]
+        spec = self.vectors["request"]
+        for label, secret in (("none", None), ("empty", "")):
             with self.subTest(secret=secret):
                 client, failures = self._make_client(app_secret=secret)
-                path = self.tmp / "never" / "license.authforge"
-                with patch(
-                    "authforge.urllib.request.urlopen",
-                    side_effect=AssertionError("must not reach the network"),
-                ) as urlopen:
-                    with self.assertRaises(ValueError) as ctx:
-                        client.activate_offline(self.config["licenseKey"], path=str(path))
-                urlopen.assert_not_called()
-                self.assertIn("app_secret is required for online APIs", str(ctx.exception))
-                self.assertFalse(path.parent.exists())
+                path = self.tmp / label / "license.authforge"
+                ok, exc, requests = self._activate(client, case, path)
+                self.assertIsNone(exc)
+                self.assertIs(ok, True)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0].full_url, self.BASE_URL + spec["path"])
+                body = json.loads(requests[0].data.decode("utf-8"))
+                self.assertEqual(list(body), ["appId", "licenseKey", "hwid", "nonce"])
+                self.assertEqual(sorted(body), sorted(f for f in spec["bodyFields"] if f != "appSecret"))
+                self.assertEqual(body["appId"], self.config["appId"])
+                self.assertEqual(body["licenseKey"], self.config["licenseKey"])
+                self.assertEqual(body["hwid"], self.config["hwid"])
+                self.assertRegex(body["nonce"], r"^[0-9a-f]{32}$")
+                self.assertEqual(path.read_bytes(), case["expect"]["fileWritten"].encode("utf-8"))
+                self.assertTrue(client.is_authenticated())
+                self.assertEqual(client.get_session_kind(), "offline")
                 self.assertEqual(failures, [])
+                self.exit.assert_not_called()
+
+    def test_app_secret_required_raises_with_the_code_and_what_to_change(self) -> None:
+        for secret in (None, ""):
+            with self.subTest(secret=secret):
+                self.sleep.reset_mock()
+                client, failures = self._make_client(app_secret=secret)
+                path = self.tmp / "never" / "license.authforge"
+                case = {"response": {"status": 401, "body": {"status": "failed", "error": "app_secret_required"}}}
+                ok, exc, requests = self._activate(client, case, path)
+                self.assertIsNone(ok)
+                self.assertIs(type(exc), authforge.AuthForgeError)
+                self.assertEqual(exc.code, "app_secret_required")
+                self.assertEqual(str(exc), APP_SECRET_REQUIRED_MESSAGE)
+                self.assertTrue(exc.fatal)
+                self.assertEqual(len(requests), 1, "a definitive answer is not retried")
+                self.assertNotIn("appSecret", json.loads(requests[0].data.decode("utf-8")))
+                self.sleep.assert_not_called()
+                self.assertEqual(failures, [])
+                self.assertIsNone(client.get_last_failure())
+                self.assertFalse(path.parent.exists())
                 self._assert_unauthenticated(client)
+                self.exit.assert_not_called()
 
     def test_sends_the_same_hwid_as_login(self) -> None:
         # Real fingerprint (no override): the HWID login() sends must be the one
@@ -1719,7 +1772,9 @@ class SelfServeActivationTests(unittest.TestCase):
         self.assertIs(offline["replay"], True)
         self.assertEqual(client.get_session_kind(), "offline")
 
-    def test_empty_license_key_is_checked_before_app_secret(self) -> None:
+    def test_empty_license_key_is_refused_before_any_request_without_an_app_secret_too(self) -> None:
+        # A client without an app secret is checked the same way: there is no
+        # longer a refusal for the missing secret after the license key check.
         client, failures = self._make_client(app_secret=None)
         with patch(
             "authforge.urllib.request.urlopen",
@@ -3341,6 +3396,310 @@ class SdkIdentificationTests(_FakeServerTestCase):
             self.assertEqual(self._sdk_header(request), self.expected)
 
 
+class AppSecretOptionalTests(_FakeServerTestCase):
+    """The app secret is optional: a client without one (``None`` or ``""``)
+    sends no ``appSecret`` field, one with a secret sends it as before, and
+    ``app_secret_required`` is a definitive answer whose message says what to
+    change. Clocks and ticks are driven by hand, as in SessionRenewalTests."""
+
+    NO_SECRET = (("None", None), ("the empty string", ""))
+    KEY_ONLY = ["appId", "licenseKey", "hwid", "nonce"]
+    WITH_SECRET = ["appId", "appSecret", "licenseKey", "hwid", "nonce"]
+    SELF_BAN_FLAGS = ["revokeLicense", "blacklistHwid", "blacklistIp"]
+    HEARTBEAT = ["appId", "sessionToken", "nonce", "hwid"]
+    PATHS = [
+        "/auth/validate",
+        "/auth/validate",
+        "/auth/heartbeat",
+        "/auth/renew",
+        "/auth/selfban",
+        "/auth/offline/activate",
+    ]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sleep = _patch_sdk_sleep(self)
+        self.clock = {"wall": 1_900_000_000.0, "mono": 1_000.0, "server": 1_900_000_000.0}
+        self.server.clock = lambda: self.clock["server"]
+
+    def _client(self, **overrides) -> AuthForgeClient:
+        overrides.setdefault("heartbeat_interval", 60)
+        overrides.setdefault("hwid_override", "secret-test-device")
+        client = self._make_client(**overrides)
+        client._wall_clock = lambda: self.clock["wall"]
+        client._monotonic_clock = lambda: self.clock["mono"]
+        client._start_heartbeat_once = lambda: None
+        return client
+
+    def _advance(self, seconds: float) -> None:
+        for name in ("wall", "mono", "server"):
+            self.clock[name] += seconds
+
+    def _codes(self) -> list:
+        return [(reason, getattr(exc, "code", exc)) for reason, exc in self.failures]
+
+    def _refuse(self, path: str) -> None:
+        """Answer the next request to ``path`` with HTTP 401 app_secret_required."""
+        self.server.scripted.setdefault(path, []).append(_failed_http(401, "app_secret_required"))
+
+    def _run_the_calls(self, **overrides) -> list:
+        """The five calls that can carry the app secret, and a check-in,
+        against a server that admits everything: login, validate_license, a
+        check-in answered session_expired and the renewal after it, self_ban
+        before a session, and activate_offline (answered invalid_key; only
+        its request matters here). Returns the six bodies as sent, keys in
+        the order of the raw JSON."""
+        self.server.requests.clear()
+        self.failures.clear()
+        client = self._client(online_heartbeat=True, **overrides)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertTrue(client.validate_license(self.LICENSE_KEY)["valid"])
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.assertTrue(client._heartbeat_tick())
+        self.assertTrue(client.is_authenticated())
+        client.logout()
+        self.assertEqual(client.self_ban(license_key=self.LICENSE_KEY), {"status": "ok"})
+        self.server.scripted["/auth/offline/activate"] = [_failed_http(401, "invalid_key")]
+        with self.assertRaises(authforge.AuthForgeError) as ctx:
+            client.activate_offline(self.LICENSE_KEY)
+        self.assertEqual(ctx.exception.code, "invalid_key")
+        self.assertEqual(self.failures, [])
+        self.assertEqual(self.server.paths(), self.PATHS)
+        self.sleep.assert_not_called()
+        return self.server.bodies()
+
+    # The request bodies ---------------------------------------------------
+
+    def test_a_client_without_an_app_secret_sends_no_app_secret_field_on_any_call(self) -> None:
+        for label, secret in self.NO_SECRET:
+            with self.subTest(app_secret=label):
+                bodies = self._run_the_calls(app_secret=secret)
+                for request in self.server.requests:
+                    # The raw JSON: not empty, not null, not there at all.
+                    self.assertNotIn(b"appSecret", request.data)
+                login, validate, heartbeat, renew, self_ban, activate = bodies
+                for body in bodies:
+                    self.assertNotIn("appSecret", body)
+                for body in (login, validate, renew, activate):
+                    self.assertEqual(list(body), self.KEY_ONLY)
+                self.assertEqual(list(self_ban), self.KEY_ONLY + self.SELF_BAN_FLAGS)
+                self.assertEqual(list(heartbeat), self.HEARTBEAT)
+                for body in (login, validate, renew, self_ban, activate):
+                    self.assertEqual(body["appId"], "app-id")
+                    self.assertEqual(body["licenseKey"], self.LICENSE_KEY)
+                    self.assertEqual(body["hwid"], "secret-test-device")
+                self.assertEqual(
+                    (self_ban["revokeLicense"], self_ban["blacklistHwid"], self_ban["blacklistIp"]),
+                    (False, True, False),
+                )
+
+    def test_a_client_with_an_app_secret_sends_it_with_the_same_keys_as_before(self) -> None:
+        login, validate, heartbeat, renew, self_ban, activate = self._run_the_calls()
+        for body in (login, validate, renew, self_ban, activate):
+            self.assertEqual(body["appSecret"], "app-secret")
+        # The keys, in the order they have always had.
+        for body in (login, validate, renew, activate):
+            self.assertEqual(list(body), self.WITH_SECRET)
+        self.assertEqual(list(self_ban), self.WITH_SECRET + self.SELF_BAN_FLAGS)
+        # A check-in never carried the secret.
+        self.assertEqual(list(heartbeat), self.HEARTBEAT)
+
+    def test_ttl_seconds_still_follows_the_other_fields(self) -> None:
+        for label, overrides, keys in (
+            ("with a secret", {}, self.WITH_SECRET),
+            ("None", {"app_secret": None}, self.KEY_ONLY),
+            ("the empty string", {"app_secret": ""}, self.KEY_ONLY),
+        ):
+            with self.subTest(app_secret=label):
+                login, validate, _heartbeat, renew, _self_ban, activate = self._run_the_calls(
+                    ttl_seconds=7200, **overrides
+                )
+                for body in (login, validate, renew):
+                    self.assertEqual(list(body), keys + ["ttlSeconds"])
+                    self.assertEqual(body["ttlSeconds"], 7200)
+                self.assertEqual(list(activate), keys)
+
+    def test_self_ban_with_a_session_is_unchanged_with_and_without_a_secret(self) -> None:
+        for label, overrides in (("with a secret", {}), ("None", {"app_secret": None}), ("empty", {"app_secret": ""})):
+            with self.subTest(app_secret=label):
+                self.server.requests.clear()
+                client = self._client(**overrides)
+                self.assertTrue(client.login(self.LICENSE_KEY))
+                client.self_ban()
+                self.assertEqual(
+                    list(self.server.bodies()[-1]),
+                    ["appId", "sessionToken", "hwid", "revokeLicense", "blacklistHwid", "blacklistIp"],
+                )
+                client.logout()
+
+    # app_secret_required --------------------------------------------------
+
+    def test_app_secret_required_is_a_known_definitive_code(self) -> None:
+        self.assertIn("app_secret_required", authforge.KNOWN_SERVER_ERRORS)
+        self.assertIn("app_secret_required", authforge.DEFINITIVE_ERROR_CODES)
+        self.assertNotIn("app_secret_required", authforge.TRANSIENT_ERROR_CODES)
+        self.assertFalse(authforge.is_transient_error("app_secret_required"))
+        error = authforge.AuthForgeError("app_secret_required")
+        self.assertTrue(error.fatal)
+        self.assertFalse(error.transient)
+        # One constant, the contract's sentence character for character.
+        self.assertEqual(authforge._APP_SECRET_REQUIRED_MESSAGE, APP_SECRET_REQUIRED_MESSAGE)
+        self.assertEqual(
+            APP_SECRET_REQUIRED_MESSAGE,
+            "app_secret_required: this app requires its app secret and the request sent none. "
+            "Give the client the app secret, or stop requiring it in the AuthForge dashboard: "
+            "the app's Settings, General, App secret requirement",
+        )
+
+    def test_login_validate_self_ban_and_activation_fail_once_with_the_code_and_what_to_change(self) -> None:
+        for label, secret in self.NO_SECRET:
+            with self.subTest(app_secret=label):
+                self.server.requests.clear()
+                self.failures.clear()
+                client = self._client(app_secret=secret)
+
+                self._refuse("/auth/validate")
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                self.assertEqual(self.server.paths(), ["/auth/validate"], "a definitive answer is not retried")
+                self.assertEqual(len(self.failures), 1)
+                reason, exc = self.failures[0]
+                self.assertEqual(reason, "login_failed")
+                self.assertIs(type(exc), authforge.AuthForgeError)
+                self.assertEqual(exc.code, "app_secret_required")
+                self.assertEqual(str(exc), APP_SECRET_REQUIRED_MESSAGE)
+                self.assertEqual(exc.args, (APP_SECRET_REQUIRED_MESSAGE,))
+                self.assertTrue(exc.fatal)
+                self.assertFalse(exc.transient)
+                self.assertFalse(authforge.is_transient_error(exc))
+                last = client.get_last_failure()
+                self.assertEqual((last["reason"], last["code"]), ("login_failed", "app_secret_required"))
+                self.assertIs(last["error"], exc)
+                self.assertFalse(client.is_authenticated())
+                self.assertIsNone(client.get_session_kind())
+
+                # validate_license: the code stays bare, the text is the message.
+                self._refuse("/auth/validate")
+                self.assertEqual(
+                    client.validate_license(self.LICENSE_KEY),
+                    {"valid": False, "code": "app_secret_required", "error": APP_SECRET_REQUIRED_MESSAGE},
+                )
+                self.assertEqual(len(self.server.requests), 2)
+
+                # self_ban before a session: the plain ValueError it always
+                # raised, whose text starts with the code.
+                self._refuse("/auth/selfban")
+                with self.assertRaises(ValueError) as ctx:
+                    client.self_ban(license_key=self.LICENSE_KEY)
+                self.assertIs(type(ctx.exception), ValueError)
+                self.assertEqual(ctx.exception.args, (APP_SECRET_REQUIRED_MESSAGE,))
+                self.assertEqual(str(ctx.exception).split(":", 1)[0], "app_secret_required")
+                self.assertEqual(len(self.server.requests), 3)
+
+                self._refuse("/auth/offline/activate")
+                with self.assertRaises(authforge.AuthForgeError) as ctx:
+                    client.activate_offline(self.LICENSE_KEY)
+                self.assertEqual(ctx.exception.code, "app_secret_required")
+                self.assertEqual(str(ctx.exception), APP_SECRET_REQUIRED_MESSAGE)
+                self.assertTrue(ctx.exception.fatal)
+                self.assertEqual(
+                    self.server.paths(),
+                    ["/auth/validate", "/auth/validate", "/auth/selfban", "/auth/offline/activate"],
+                )
+                for body in self.server.bodies():
+                    self.assertNotIn("appSecret", body)
+                # Only login reports through on_failure; nothing waited.
+                self.assertEqual(len(self.failures), 1)
+                self.assertEqual(client.get_last_failure()["reason"], "login_failed")
+                self.sleep.assert_not_called()
+                self.assertFalse(client.is_authenticated())
+                self.assertEqual(self.server.scripted["/auth/validate"], [])
+
+    def test_default_mode_a_renewal_answered_app_secret_required_ends_the_session(self) -> None:
+        client = self._client(app_secret=None)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3700)
+        self.assertFalse(client.is_authenticated())
+        self._refuse("/auth/renew")
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/renew"])
+        self.assertEqual(list(self.server.bodies()[1]), self.KEY_ONLY)
+        self.assertEqual(self._codes(), [("heartbeat_failed", "app_secret_required")])
+        exc = self.failures[0][1]
+        self.assertIs(type(exc), authforge.AuthForgeError)
+        self.assertEqual(str(exc), APP_SECRET_REQUIRED_MESSAGE)
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("heartbeat_failed", "app_secret_required"))
+        self.assertIs(last["error"], exc)
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client.get_session_kind())
+        # Nothing is sent after the session ended.
+        self._advance(60)
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(len(self.failures), 1)
+        self.sleep.assert_not_called()
+
+    def test_online_check_ins_a_renewal_answered_app_secret_required_ends_the_session(self) -> None:
+        # The seller set the app back to requiring the secret while a client
+        # without one was running: the session is still inside its lifetime,
+        # and the definitive answer ends it all the same.
+        client = self._client(app_secret="", online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self._refuse("/auth/renew")
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat", "/auth/renew"])
+        self.assertNotIn("appSecret", self.server.bodies()[2])
+        self.assertEqual(self._codes(), [("heartbeat_failed", "app_secret_required")])
+        self.assertEqual(str(self.failures[0][1]), APP_SECRET_REQUIRED_MESSAGE)
+        self.assertFalse(client.is_authenticated())
+        self._advance(60)
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(len(self.failures), 1)
+        self.sleep.assert_not_called()
+
+    def test_without_a_callback_the_session_end_line_prints_the_code_only(self) -> None:
+        client = self._client(app_secret=None, on_failure=None)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3700)
+        self._refuse("/auth/renew")
+        stderr = io.StringIO()
+        with patch("authforge.sys.stderr", stderr):
+            self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(stderr.getvalue(), "AuthForge: session ended (app_secret_required)\n")
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("heartbeat_failed", "app_secret_required"))
+        self.assertEqual(str(last["error"]), APP_SECRET_REQUIRED_MESSAGE)
+        self.assertFalse(client.is_authenticated())
+
+    def test_a_client_with_a_secret_reports_the_code_the_same_way(self) -> None:
+        # The server never answers a request that carries the secret this
+        # way; if one arrives all the same, it is the same definitive failure.
+        client = self._client()
+        self._refuse("/auth/validate")
+        self.assertFalse(client.login(self.LICENSE_KEY))
+        self.assertEqual(self.server.bodies()[0]["appSecret"], "app-secret")
+        self.assertEqual(self._codes(), [("login_failed", "app_secret_required")])
+        self.assertEqual(str(self.failures[0][1]), APP_SECRET_REQUIRED_MESSAGE)
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_other_codes_keep_their_bare_message(self) -> None:
+        client = self._client(app_secret=None)
+        for code in ("invalid_app", "invalid_key", "bad_request", "some_future_code"):
+            with self.subTest(code=code):
+                self.failures.clear()
+                self.server.scripted["/auth/validate"] = [_failed_http(401, code), _failed_http(401, code)]
+                self.assertFalse(client.login(self.LICENSE_KEY))
+                exc = self.failures[0][1]
+                self.assertEqual((exc.code, str(exc)), (code, code))
+                self.assertEqual(
+                    client.validate_license(self.LICENSE_KEY), {"valid": False, "code": code, "error": code}
+                )
+
+
 class _ScenarioServer:
     """The fake server of session_scenario_vectors.json: a real HTTP server
     on 127.0.0.1 (a thread per connection, ``Connection: close``) that answers
@@ -3487,6 +3846,7 @@ class SessionScenarioTests(unittest.TestCase):
                 "auto_renew_off_and_the_clocks",
                 "update_window",
                 "login_responses",
+                "no_app_secret",
             ],
         )
 
@@ -3494,6 +3854,67 @@ class SessionScenarioTests(unittest.TestCase):
         for scenario in self.vectors["scenarios"]:
             with self.subTest(scenario=scenario["name"]):
                 self._run(scenario)
+
+    def test_the_no_app_secret_scenario_uses_the_new_conventions(self) -> None:
+        scenario = next(s for s in self.vectors["scenarios"] if s["name"] == "no_app_secret")
+        self.assertIs(scenario["config"]["withoutAppSecret"], True)
+        requests = [r for step in scenario["steps"] for r in step["expect"]["requests"]]
+        self.assertGreaterEqual(len(requests), 7)
+        for request in requests:
+            self.assertIn("appSecret", request["absent"])
+            self.assertNotIn("appSecret", request["fields"])
+        self.assertEqual(
+            scenario["steps"][-1]["expect"]["login"],
+            {"error": "app_secret_required", "message": APP_SECRET_REQUIRED_MESSAGE},
+        )
+        for other in self.vectors["scenarios"]:
+            if other is not scenario:
+                self.assertNotIn("withoutAppSecret", other["config"])
+
+    def test_the_harness_checks_absent_keys_and_the_login_message(self) -> None:
+        # A key that is present with an empty or null value is not absent,
+        # and a failure text that lacks the expected message is a problem.
+        step = {
+            "expect": {
+                "requests": [{"path": "/auth/validate", "fields": {}, "absent": ["appSecret"]}],
+                "authenticated": False,
+            }
+        }
+        client = MagicMock()
+        client.is_authenticated.return_value = False
+        state = {"hwid": None, "nonces": set()}
+
+        def problems_for(raw: str) -> list:
+            server = MagicMock()
+            server.unanswered = 0
+            server.leftover.return_value = 0
+            server.requests = [("/auth/validate", json.loads(raw), None)]
+            return self._check_step(step, client, server, [], None, state)
+
+        self.assertEqual(problems_for('{"appId":"a"}'), [])
+        for raw in ('{"appId":"a","appSecret":""}', '{"appId":"a","appSecret":null}', '{"appSecret":"s"}'):
+            with self.subTest(raw=raw):
+                self.assertEqual(problems_for(raw), ["request 1 /auth/validate: appSecret must be absent"])
+
+        login_step = {
+            "expect": {
+                "requests": [],
+                "authenticated": False,
+                "login": {"error": "app_secret_required", "message": APP_SECRET_REQUIRED_MESSAGE},
+            }
+        }
+        server = MagicMock()
+        server.unanswered = 0
+        server.leftover.return_value = 0
+        server.requests = []
+        for text, wanted in ((APP_SECRET_REQUIRED_MESSAGE, 0), ("app_secret_required", 1)):
+            with self.subTest(text=text):
+                client.get_last_failure.return_value = {
+                    "reason": "login_failed",
+                    "code": "app_secret_required",
+                    "error": authforge.AuthForgeError("app_secret_required", text),
+                }
+                self.assertEqual(len(self._check_step(login_step, client, server, [], False, state)), wanted)
 
     def _run(self, scenario: dict) -> None:
         app = self.vectors["app"]
@@ -3507,7 +3928,8 @@ class SessionScenarioTests(unittest.TestCase):
         config = scenario["config"]
         client = AuthForgeClient(
             app["appId"],
-            app["appSecret"],
+            # config.withoutAppSecret: the client is given no app secret.
+            None if config.get("withoutAppSecret") is True else app["appSecret"],
             self.vectors["publicKey"],
             heartbeat_interval=config["heartbeatInterval"],
             api_base_url=server.base_url,
@@ -3593,6 +4015,8 @@ class SessionScenarioTests(unittest.TestCase):
                 last = client.get_last_failure()
                 if logged_in is not False or last is None or last["code"] != wanted_login["error"]:
                     problems.append(f"login returned {logged_in!r} with last failure {last!r}, wanted {wanted_login}")
+                elif "message" in wanted_login and wanted_login["message"] not in str(last["error"]):
+                    problems.append(f"login failure text {str(last['error'])!r} lacks {wanted_login['message']!r}")
         if client.is_authenticated() != expect["authenticated"]:
             problems.append(f"is_authenticated() is {client.is_authenticated()}, wanted {expect['authenticated']}")
         for name, getter in (
