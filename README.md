@@ -58,7 +58,7 @@ from authforge import AuthForgeClient
 
 client = AuthForgeClient(
     app_id="YOUR_APP_ID",           # from your AuthForge dashboard
-    app_secret="YOUR_APP_SECRET",   # pass None if your app does not require the app secret
+    app_secret=None,                # or your app secret, if your app requires it
     public_key="YOUR_PUBLIC_KEY",   # from your AuthForge dashboard
 )
 
@@ -197,8 +197,8 @@ File format (version 1): PEM-style armor with informational headers, a base64 JS
 
 Each app has a setting in the AuthForge dashboard, under the app's Settings, General, "App secret requirement":
 
-- **The app requires its app secret** (every app until its owner changes the setting): pass `app_secret`. A request without it is answered `app_secret_required`.
-- **The app does not require it**: pass `app_secret=None` (or `""`). The client then sends no secret on `login()`, `validate_license()`, a renewal, `self_ban()` and `activate_offline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
+- **The app requires its app secret** (an app created while new apps still required it, until its owner changes the setting; or an app whose owner chose to require it): pass `app_secret`. A request without it is answered `app_secret_required`.
+- **The app does not require it** (every new app): pass `app_secret=None` (or `""`). The client then sends no secret on `login()`, `validate_license()`, a renewal, `self_ban()` and `activate_offline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
 
 ```python
 client = AuthForgeClient(
@@ -233,7 +233,7 @@ LICENSE_PATH = os.path.join(os.path.expanduser("~"), ".myapp", "license.authforg
 
 client = AuthForgeClient(
     app_id="YOUR_APP_ID",
-    app_secret="YOUR_APP_SECRET",  # pass None if your app does not require the app secret
+    app_secret=None,  # or your app secret, if your app requires it
     public_key="YOUR_PUBLIC_KEY",
     on_failure=lambda reason, exc: None,  # login_from_file reports why it failed here
 )

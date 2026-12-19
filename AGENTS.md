@@ -49,7 +49,7 @@ def on_failure(reason: str, exc: Optional[Exception]) -> None:
 def main() -> None:
     client = AuthForgeClient(
         app_id="YOUR_APP_ID",
-        app_secret="YOUR_APP_SECRET",
+        app_secret=None,  # or the app secret, if the app requires it
         public_key="YOUR_PUBLIC_KEY",  # required: base64 Ed25519 key from the dashboard
         on_failure=on_failure,
     )
@@ -205,7 +205,7 @@ LICENSE_PATH = os.path.join(os.path.expanduser("~"), ".myapp", "license.authforg
 
 client = AuthForgeClient(
     app_id="YOUR_APP_ID",
-    app_secret="YOUR_APP_SECRET",  # pass None if the app does not require the app secret
+    app_secret=None,  # or the app secret, if the app requires it
     public_key="YOUR_PUBLIC_KEY",
     on_failure=lambda reason, exc: None,  # receives ("offline_login_failed", exc) from login_from_file
 )
@@ -256,7 +256,7 @@ If the main thread blocks instead of looping, `_thread.interrupt_main()` from th
 
 ## Do NOT
 
-- Do not add the app secret to a build whose app does not require it: pass `app_secret=None`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not add the app secret to a build whose app does not require it: pass `app_secret=None`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it: use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it: it is definitive. The app requires its app secret and the client has none; pass `app_secret`, or the app owner stops requiring it in the dashboard
 - Do not embed the App Secret in air-gapped / `login_from_file` builds: pass `None` or `""`; verification only needs app id + public key. (Self-serve `activate_offline()` builds make one online call; they ship the secret only if the app requires it.)
