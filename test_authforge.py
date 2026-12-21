@@ -18,6 +18,7 @@ import time
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2076,6 +2077,8 @@ class HwidV2Tests(unittest.TestCase):
 
 
 _OMIT = object()
+# Taken before any test patches it.
+_REAL_URLOPEN = urllib.request.urlopen
 
 
 def _iso_ms(seconds: float) -> str:
@@ -2947,6 +2950,119 @@ class RequestAttemptTests(_FakeServerTestCase):
                 self.assertFalse(client.login(self.LICENSE_KEY))
                 self.assertEqual(len(self.server.requests), 1)
                 self.assertEqual(client.get_last_failure()["code"], code)
+
+
+class NetworkFailureCodeTests(_FakeServerTestCase):
+    """A request that reaches no server fails with the same documented code,
+    ``network_error`` or ``timeout``, from every call. The failures are made
+    below urllib (no address, no connection, no answer), so the text each
+    exception carries is the real one, and nothing leaves the machine."""
+
+    CALLS = ("login", "validate_license", "check-in", "renewal", "activate_offline", "self_ban")
+
+    def setUp(self) -> None:
+        super().setUp()
+        _patch_sdk_sleep(self)
+
+    @contextlib.contextmanager
+    def _failing(self, kind: str):
+        """Yields the base URL of a server that cannot be reached."""
+        if kind == "refused":
+            error = ConnectionRefusedError(10061, "connection refused")
+            with patch("socket.create_connection", side_effect=error):
+                yield "http://127.0.0.1:9"
+        elif kind == "dns":
+            error = socket.gaierror(11001, "getaddrinfo failed")
+            with patch("socket.getaddrinfo", side_effect=error):
+                yield "https://auth.authforge.invalid"
+        else:  # it accepts the connection and never answers
+            with socket.create_server(("127.0.0.1", 0)) as silent:
+                yield f"http://127.0.0.1:{silent.getsockname()[1]}"
+
+    def _run(self, call: str, kind: str) -> tuple:
+        """``(code, text)`` as the call reports them."""
+        self.failures.clear()
+        client = self._make_client(request_timeout=0.2, online_heartbeat=True)
+        if call in ("check-in", "renewal"):
+            with patch.object(client, "_start_heartbeat_once"):
+                self.assertTrue(client.login(self.LICENSE_KEY))
+        if call == "renewal":
+            client._session_lifetime = 0.0
+        # From here on the requests go through the real urlopen.
+        with self._failing(kind) as base_url, patch("authforge.urllib.request.urlopen", _REAL_URLOPEN):
+            client.api_base_url = base_url
+            if call == "login":
+                self.assertFalse(client.login(self.LICENSE_KEY))
+            elif call == "validate_license":
+                result = client.validate_license(self.LICENSE_KEY)
+                self.assertFalse(result["valid"])
+                self.assertEqual(self.failures, [])
+                return result["code"], result["error"]
+            elif call == "check-in":
+                self.assertTrue(client._heartbeat_tick())
+            elif call == "renewal":
+                # The session has run out, so the failed renewal ends it; the
+                # network failure is the cause of that session_expired.
+                self.assertFalse(client._heartbeat_tick())
+                self.assertEqual(client.get_last_failure()["code"], "session_expired")
+                cause = client.get_last_failure()["error"].__cause__
+                return cause.code, str(cause)
+            else:
+                with self.assertRaises(authforge.AuthForgeError) as ctx:
+                    if call == "activate_offline":
+                        client.activate_offline(self.LICENSE_KEY)
+                    else:
+                        client.self_ban(license_key=self.LICENSE_KEY)
+                self.assertEqual(self.failures, [])
+                return ctx.exception.code, str(ctx.exception)
+        self.assertEqual(len(self.failures), 1, self.failures)
+        last = client.get_last_failure()
+        self.assertIs(last["error"], self.failures[0][1])
+        self.assertEqual(last["error"].code, last["code"])
+        return last["code"], str(last["error"])
+
+    def test_every_call_reports_the_documented_code(self) -> None:
+        for kind, code in (("refused", "network_error"), ("dns", "network_error"), ("timeout", "timeout")):
+            for call in self.CALLS:
+                with self.subTest(kind=kind, call=call):
+                    reported, text = self._run(call, kind)
+                    self.assertEqual(reported, code)
+                    # What went wrong stays readable in the message.
+                    self.assertTrue(text.startswith("url_error: "), text)
+                    self.assertGreater(len(text), len("url_error: "))
+                    self.assertTrue(authforge.is_transient_error(reported))
+
+    def test_validate_license_never_returns_free_text_as_the_code(self) -> None:
+        # Text that is not a code: the answer's payload is not base64.
+        def garbage(_request):
+            return _urlopen_ok({"status": "success", "payload": "a", "signature": "b"})
+
+        self.server.scripted["/auth/validate"] = [garbage]
+        result = self._make_client().validate_license(self.LICENSE_KEY)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["code"], "unknown_error")
+        self.assertNotEqual(result["error"], "unknown_error")
+
+    def test_validate_license_keeps_every_other_code(self) -> None:
+        for label, answer, code in (
+            ("server code", _failed_http(403, "revoked"), "revoked"),
+            ("unknown server code", _failed_http(403, "brand_new_code"), "brand_new_code"),
+            ("html error page", _http_error(502, b"<html>"), "http_error_502"),
+            ("not json", _ok_response(b"<html>"), "invalid_json_response"),
+            ("no payload", lambda _r: _urlopen_ok({"status": "success"}), "missing_payload"),
+        ):
+            with self.subTest(case=label):
+                self.server.scripted["/auth/validate"] = [answer]
+                result = self._make_client().validate_license(self.LICENSE_KEY)
+                self.assertEqual((result["code"], result["error"]), (code, code))
+        for label, overrides, code in (
+            ("wrong nonce", {"nonce": "another"}, "nonce_mismatch"),
+            ("no session token", {"sessionToken": _OMIT}, "missing_sessionToken"),
+        ):
+            with self.subTest(case=label):
+                self.server.validate_overrides = overrides
+                result = self._make_client().validate_license(self.LICENSE_KEY)
+                self.assertEqual((result["code"], result["error"]), (code, code))
 
 
 class RateLimitExplanationTests(_FakeServerTestCase):

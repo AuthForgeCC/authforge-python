@@ -71,7 +71,10 @@ class ValidateLicenseSuccess(TypedDict):
 
 class ValidateLicenseFailure(TypedDict):
     valid: Literal[False]
+    # The server's error code or an SDK code ("network_error", "timeout", ...).
     code: str
+    # The message: the code, or the code's explanation (for a network failure
+    # what the connection reported). For display and logs only.
     error: str
 
 
@@ -662,6 +665,9 @@ TRANSIENT_ERROR_CODES = frozenset(
     }
 )
 _SERVER_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# The same for the SDK's own checks of an answer, some of which name a field
+# in its spelling (missing_sessionToken).
+_RESULT_CODE_RE = re.compile(r"[a-z][A-Za-z0-9_]{0,63}")
 
 # The message for ``app_secret_required``: the app requires its app secret
 # and this client sent none. Final until the client is given the secret or
@@ -1373,7 +1379,12 @@ class AuthForgeClient:
 
     def validate_license(self, license_key: str) -> ValidateLicenseResult:
         """Validate like :meth:`login` (same /auth/validate + signatures) without storing
-        session state or starting the heartbeat thread."""
+        session state or starting the heartbeat thread.
+
+        Never raises for a failed validation and never calls ``on_failure``: a
+        failure is ``{"valid": False, "code": ..., "error": ...}``, where
+        ``code`` is the server's error code or an SDK code (``revoked``,
+        ``network_error``, ``timeout``, ...) and ``error`` the message."""
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
         try:
@@ -1417,18 +1428,19 @@ class AuthForgeClient:
                 result["license_label"] = parsed["license_label"]
             return result
         except Exception as exc:
-            code = str(exc)
-            # A response bound to another device or license carries a message,
-            # and so do a rate limit the server explained and a missing app
-            # secret; callers matching on the code must still see
-            # signature_mismatch / rate_limited / app_secret_required.
-            if isinstance(exc, AuthForgeError) and exc.code in (
-                "signature_mismatch",
-                "rate_limited",
-                "app_secret_required",
-            ):
-                code = exc.code
-            return {"valid": False, "code": code, "error": str(exc)}
+            return {"valid": False, "code": self._result_code(exc), "error": str(exc)}
+
+    @staticmethod
+    def _result_code(exc: Exception) -> str:
+        """The ``code`` of a failed ``validate_license()``: an
+        :class:`AuthForgeError`'s own code. Any other exception is one of the
+        SDK's checks of the answer, whose text is the code itself
+        (``nonce_mismatch``, ``missing_sessionToken``, ...); text that is not
+        a code (a library's sentence) is ``unknown_error``."""
+        if isinstance(exc, AuthForgeError):
+            return exc.code
+        text = str(exc)
+        return text if _RESULT_CODE_RE.fullmatch(text) else "unknown_error"
 
     def self_ban(
         self,
