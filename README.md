@@ -101,14 +101,14 @@ client = AuthForgeClient(
 | `heartbeat_mode` | `str \| None` | `None` | Deprecated shim (see [Migrating from heartbeat_mode](#migrating-from-heartbeat_mode)). Use `online_heartbeat` instead. |
 | `heartbeat_interval` | int | `900` | Seconds between background checks (minimum `10`; default 15 min). Applies to both grace period checks and online check-ins. Keep it below half the session TTL: the constructor warns on stderr when it is not, since sessions may lapse between checks. |
 | `api_base_url` | str | `https://auth.authforge.cc` | API endpoint. Must be `https://`; plain `http://` is accepted only for `127.0.0.1`, `::1` or `localhost` (a local test server), anything else raises `ValueError`. |
-| `on_failure` | callable | `None` | Callback `(reason: str, exc: Exception | None)` on auth failure (see [Failure Handling](#failure-handling)) |
+| `on_failure` | callable | `None` | Callback `(reason: str, exc: Exception \| None)` on auth failure (see [Failure Handling](#failure-handling)) |
 | `request_timeout` | int | `15` | HTTP request timeout in seconds |
 | `ttl_seconds` | `int \| None` | `None` (server default: 86400) | The session TTL: how long the app keeps running on one signed session. Server clamps to `[3600, 604800]` (1h to 7d); preserved across check-in refreshes and sent with renewals. |
 | `hwid_override` | `str \| None` | `None` | Optional custom hardware/subject identifier. When set to a non-empty value, the SDK uses it instead of deriving the HWID from the OS machine id. |
 | `online_heartbeat` | bool (keyword-only) | `False` | Enable online check-ins: periodic `POST /auth/heartbeat`, which picks up a revocation, an expiry or a device reset within one interval. |
 | `auto_renew` | bool (keyword-only) | `True` | Keep the session while the app runs: refresh it with one check-in near its end and renew a lapsed one with `POST /auth/renew` (see [Session renewal](#session-renewal)). `False` restores 2.0.1: the session ends when its TTL runs out. |
 | `exit_on_failure` | bool (keyword-only) | `False` | `True` restores 2.0.1: a failure with no `on_failure`, or whose `on_failure` raises, ends the process with `os._exit(1)`. Off by default: `login()` returns `False` and a background failure ends the session, not the process. |
-| `app_version` | `str \| None` (keyword-only) | `None` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Left out, nothing is sent. |
+| `app_version` | `str \| None` (keyword-only) | `None` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
 
 ### Identity-based binding example (Telegram/Discord)
 
