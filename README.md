@@ -108,6 +108,7 @@ client = AuthForgeClient(
 | `online_heartbeat` | bool (keyword-only) | `False` | Enable online check-ins: periodic `POST /auth/heartbeat`, which picks up a revocation, an expiry or a device reset within one interval. |
 | `auto_renew` | bool (keyword-only) | `True` | Keep the session while the app runs: refresh it with one check-in near its end and renew a lapsed one with `POST /auth/renew` (see [Session renewal](#session-renewal)). `False` restores 2.0.1: the session ends when its TTL runs out. |
 | `exit_on_failure` | bool (keyword-only) | `False` | `True` restores 2.0.1: a failure with no `on_failure`, or whose `on_failure` raises, ends the process with `os._exit(1)`. Off by default: `login()` returns `False` and a background failure ends the session, not the process. |
+| `app_version` | `str \| None` (keyword-only) | `None` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Left out, nothing is sent. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -147,7 +148,7 @@ Tune `ttl_seconds` to set the session TTL (server default 24h, clamped to 1h to 
 
 ### Session renewal
 
-A session that has run out (the machine slept or was offline through its end, or a check-in was answered `session_expired`) is renewed with `POST /auth/renew`. The request carries the app id, license key, HWID and a fresh nonce (and the app secret when the client has one, and `ttl_seconds` when set), and the response is checked like a login response (signature, nonce, HWID and license key). A renewal replaces the session and both variable maps, so variables edited since login arrive with it, and it is silent: nothing reaches `on_failure`. It never takes a seat: a device whose seat was reset, or that is past a lowered seat count, gets `hwid_mismatch` and the session ends; only `login()` can take a free seat.
+A session that has run out (the machine slept or was offline through its end, or a check-in was answered `session_expired`) is renewed with `POST /auth/renew`. The request carries the app id, license key, HWID and a fresh nonce (and the app secret when the client has one, and `ttl_seconds` and `app_version` when set), and the response is checked like a login response (signature, nonce, HWID and license key). A renewal replaces the session and both variable maps, so variables edited since login arrive with it, and it is silent: nothing reaches `on_failure`. It never takes a seat: a device whose seat was reset, or that is past a lowered seat count, gets `hwid_mismatch` and the session ends; only `login()` can take a free seat.
 
 A definitive answer ends the session with its code. A transient failure keeps the session while it has time left (reported as a transient `heartbeat_failed` with online check-ins, silent in default mode) and the next tick tries again; once the session has run out, it ends with `session_expired`. A server without the route answers 404, which counts as transient, so against an older deployment a session ends at the end of its TTL as before.
 
@@ -262,7 +263,7 @@ print("Licensed:", client.get_license_variables())
 
 `activate_offline(license_key, path=None)` returns `True` on success and raises `AuthForgeError` otherwise. It:
 
-1. Sends `appId`, `licenseKey`, the same HWID `login()` sends and a fresh nonce (and `appSecret` when the client has one), with the same retries as `login()` (`rate_limited` after 2s then 5s, one retry on a network error).
+1. Sends `appId`, `licenseKey`, the same HWID `login()` sends and a fresh nonce (and `appSecret` when the client has one, and `appVersion` when `app_version` is set), with the same retries as `login()` (`rate_limited` after 2s then 5s, one retry on a network error).
 2. Verifies the returned file with your public key(s), app id and this machine's HWID **before** writing anything. A file that fails raises `offline_file_rejected`; the message includes the verifier's reason (`bad_signature`, `wrong_app`, `hwid_mismatch`, ...).
 3. If `path` is set, writes the file byte-for-byte and atomically (temp file in the same directory, then rename), creating parent directories.
 4. Leaves the client authenticated exactly as `login_from_file()` does: `get_session_kind()` is `"offline"`, variables and `get_offline_license()` are set, no background checks start. `get_offline_license()["replay"]` is `True` when the server returned a file this machine already had.

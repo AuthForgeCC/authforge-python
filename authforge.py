@@ -965,6 +965,7 @@ class AuthForgeClient:
         online_heartbeat: bool = False,
         auto_renew: bool = True,
         exit_on_failure: bool = False,
+        app_version: Optional[str] = None,
     ) -> None:
         if not app_id or not isinstance(app_id, str):
             raise ValueError("app_id must be a non-empty string")
@@ -999,6 +1000,8 @@ class AuthForgeClient:
             )
         if heartbeat_interval < 10:
             raise ValueError("heartbeat_interval must be >= 10")
+        if app_version is not None and not isinstance(app_version, str):
+            raise ValueError("app_version must be a string or None")
 
         self.app_id = app_id
         self.app_secret = app_secret
@@ -1027,6 +1030,10 @@ class AuthForgeClient:
         self.ttl_seconds: Optional[int] = (
             int(ttl_seconds) if isinstance(ttl_seconds, int) and ttl_seconds > 0 else None
         )
+        # The version of the app this SDK is part of ("2.4.1"), or None. Sent
+        # as `appVersion` with a login, validate_license, a renewal and
+        # activate_offline; the server records it and decides nothing from it.
+        self.app_version: Optional[str] = (app_version or "").strip() or None
         # Keep the session going past its TTL: refresh it with one check-in
         # near its end (default mode) and renew a lapsed one with
         # POST /auth/renew. False behaves as 2.0.1 (apart from the clocks).
@@ -1208,6 +1215,7 @@ class AuthForgeClient:
             "licenseKey": license_key,
             "hwid": self._hwid,
             "nonce": self._generate_nonce(),
+            **self._app_version_field(),
         }
         try:
             # A network failure must raise here, never reach on_failure / os._exit.
@@ -1359,6 +1367,11 @@ class AuthForgeClient:
         has a secret, left out entirely when it has none (never sent empty)."""
         return {"appSecret": self.app_secret} if self.app_secret else {}
 
+    def _app_version_field(self) -> Dict[str, str]:
+        """The ``appVersion`` field of a request body: left out entirely when
+        the app did not give its version."""
+        return {"appVersion": self.app_version} if self.app_version else {}
+
     def login(self, license_key: str) -> bool:
         """Activate online (``POST /auth/validate``) and start the background
         checks. Returns ``False`` on failure, reported through ``on_failure``
@@ -1397,6 +1410,7 @@ class AuthForgeClient:
             }
             if self.ttl_seconds is not None:
                 body["ttlSeconds"] = self.ttl_seconds
+            body.update(self._app_version_field())
             response_obj = self._post_json("/auth/validate", body)
             expected_nonce = str(body.get("nonce", "")).strip()
             parsed = self._parse_validate_success(
@@ -1667,6 +1681,7 @@ class AuthForgeClient:
         }
         if self.ttl_seconds is not None:
             body["ttlSeconds"] = self.ttl_seconds
+        body.update(self._app_version_field())
         try:
             response_obj = self._post_json("/auth/renew", body)
             if not self._is_success_status(response_obj.get("status")):
@@ -1816,6 +1831,7 @@ class AuthForgeClient:
         }
         if self.ttl_seconds is not None:
             body["ttlSeconds"] = self.ttl_seconds
+        body.update(self._app_version_field())
         # Network failures surface once, as login_failed / network_error.
         response_obj = self._post_json("/auth/validate", body)
         expected_nonce = str(body.get("nonce", "")).strip()

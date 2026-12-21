@@ -91,6 +91,7 @@ This activates once and then runs through the grace period, refreshing or renewi
 | `online_heartbeat` | `bool` (keyword-only) | no | `False` | Enable online check-ins: periodic `POST /auth/heartbeat`, which picks up a revocation, an expiry or a device reset within one interval |
 | `auto_renew` | `bool` (keyword-only) | no | `True` | Refresh the session with one check-in near its end and renew a lapsed one with `POST /auth/renew` (1 credit). `False` restores 2.0.1: the session ends when its TTL runs out |
 | `exit_on_failure` | `bool` (keyword-only) | no | `False` | `True` restores 2.0.1: a failure with no `on_failure` (or whose `on_failure` raises) ends the process with `os._exit(1)` |
+| `app_version` | `str \| None` (keyword-only) | no | `None` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Left out, nothing is sent. |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 

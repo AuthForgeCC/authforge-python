@@ -3636,6 +3636,35 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                     self.assertEqual(body["ttlSeconds"], 7200)
                 self.assertEqual(list(activate), keys)
 
+    def test_the_app_version_is_the_last_field_of_the_calls_that_carry_it(self) -> None:
+        for ttl in (None, 7200):
+            with self.subTest(ttl_seconds=ttl):
+                login, validate, heartbeat, renew, self_ban, activate = self._run_the_calls(
+                    ttl_seconds=ttl, app_version="  2.4.1-beta.2+build.7 "
+                )
+                for body in (login, validate, renew, activate):
+                    self.assertEqual(body["appVersion"], "2.4.1-beta.2+build.7")
+                extra = ["ttlSeconds"] if ttl else []
+                for body in (login, validate, renew):
+                    self.assertEqual(list(body), self.WITH_SECRET + extra + ["appVersion"])
+                self.assertEqual(list(activate), self.WITH_SECRET + ["appVersion"])
+                # A check-in and a self-ban do not carry it.
+                self.assertEqual(list(heartbeat), self.HEARTBEAT)
+                self.assertEqual(list(self_ban), self.WITH_SECRET + self.SELF_BAN_FLAGS)
+
+    def test_no_app_version_sends_no_field(self) -> None:
+        for version in (None, "", "   "):
+            with self.subTest(app_version=version):
+                for body in self._run_the_calls(app_version=version):
+                    self.assertNotIn("appVersion", body)
+        self.assertIsNone(self._client().app_version)
+
+    def test_an_app_version_that_is_not_text_is_refused_at_construction(self) -> None:
+        for version in (2.4, 2, ["2.4.1"], b"2.4.1"):
+            with self.subTest(app_version=version), self.assertRaises(ValueError) as ctx:
+                self._client(app_version=version)
+            self.assertEqual(str(ctx.exception), "app_version must be a string or None")
+
     def test_self_ban_with_a_session_is_unchanged_with_and_without_a_secret(self) -> None:
         for label, overrides in (("with a secret", {}), ("None", {"app_secret": None}), ("empty", {"app_secret": ""})):
             with self.subTest(app_secret=label):

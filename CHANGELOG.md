@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`app_version`**: a new keyword-only option for the version of your own app, for example `2.4.1`. It is sent as `appVersion` with `login()`, `validate_license()`, a renewal and `activate_offline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. Anything but a string raises `ValueError`. An app that does not use it sends exactly what it sent before.
+
 ### Fixes
 
 - **`validate_license()` returns the documented code on a network failure.** When the request got no complete answer from the server, `code` in the result is now `network_error`, or `timeout` when the time ran out. Until now it held the exception's text (`url_error: <what the connection reported>`), so an app that compared the code with `network_error` or `timeout` never matched. The text is still in `error`. **Check this when upgrading** if your app looks for `url_error` in `code`: compare with `network_error` and `timeout`, or read `error`. `login()`, check-ins, renewals, `activate_offline()` and `self_ban()` already reported these codes and are unchanged.
