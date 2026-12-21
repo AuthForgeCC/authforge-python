@@ -2953,7 +2953,7 @@ class RequestAttemptTests(_FakeServerTestCase):
 
 
 class NetworkFailureCodeTests(_FakeServerTestCase):
-    """A request that reaches no server fails with the same documented code,
+    """A request that gets no answer fails with the same documented code,
     ``network_error`` or ``timeout``, from every call. The failures are made
     below urllib (no address, no connection, no answer), so the text each
     exception carries is the real one, and nothing leaves the machine."""
