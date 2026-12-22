@@ -5340,7 +5340,7 @@ class _ScenarioServer(_LocalHttpServer):
                 forge = entry.get("forge")
                 assert forge in (None, "message", "nonce"), entry
                 self._refusals += 1
-                refusal = {"status": "failed", "error": entry["signedError"]}
+                refusal = {"status": "failed", "error": entry["signedError"], "sessionToken": ""}
                 if "message" in entry:
                     refusal["message"] = entry["message"]
                 refusal.update(
