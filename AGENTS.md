@@ -111,7 +111,7 @@ The attribute `client.heartbeat_mode` still exists for back-compat and reflects 
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `login(license_key: str)` | `bool` | Activates: validates the license online, verifies signatures, starts the background check thread |
-| `validate_license(license_key: str)` | `ValidateLicenseResult` | Same validate + signatures as login; no session persistence or background checks; **never** calls `on_failure` or `os._exit`. A failure is `{"valid": False, "code", "error"}`: `code` is the bare code to compare (`revoked`, `network_error`, `timeout`, ...), `error` the message to log |
+| `validate_license(license_key: str)` | `ValidateLicenseResult` | Same validate + signatures as login; no session persistence or background checks; **never** calls `on_failure` or `os._exit`. A failure is `{"valid": False, "code", "error"}`: `code` is the bare code to compare (`revoked`, `network_error`, `timeout`, ...), `error` the message to log; for `kill_switch` with a message there is also `kill_switch_message` |
 | `login_from_file(path_or_text: str)` | `bool` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts background checks. Failures -> `on_failure("offline_login_failed", exc)`, `get_last_failure()` + `False`; never `os._exit` |
 | `activate_offline(license_key, path=None)` | `bool` | Self-serve offline activation: one online call -> lifetime HWID-bound `.authforge` file, verified locally before an atomic write to `path`, then applied like `login_from_file`. Returns `True`; raises `AuthForgeError` on any failure; never calls `on_failure` or `os._exit` |
 | `self_ban(*, license_key=None, session_token=None, revoke_license=True, blacklist_hwid=True, blacklist_ip=False)` | `dict` | `/auth/selfban`: blacklists the HWID (the IP only with `blacklist_ip=True`: an IP is often shared), optionally revokes (session mode only). Raises `ValueError` on any failure, a network failure as `AuthForgeError` `network_error` / `timeout`; never calls `on_failure` or `os._exit` |
@@ -135,7 +135,7 @@ The attribute `client.heartbeat_mode` still exists for back-compat and reflects 
 
 ## Error codes the server can return
 
-Full set (`KNOWN_SERVER_ERRORS`): invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, demo_quota_exceeded, system_error, offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached, plus the SDK code offline_file_rejected. Unrecognized codes are passed through verbatim.
+Full set (`KNOWN_SERVER_ERRORS`): invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, demo_quota_exceeded, system_error, kill_switch, signed_out, offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached, plus the SDK code offline_file_rejected. Unrecognized codes are passed through verbatim.
 
 Notes:
 - `replay_detected` comes from `/auth/validate` and `/auth/renew` (a renewal runs validate's checks), never from `/auth/heartbeat`. `rate_limited` can be returned by `/auth/validate`, `/auth/renew` (validate's limits) and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
@@ -143,9 +143,10 @@ Notes:
 - `app_burn_cap_reached` means the app's configured credit burn cap is hit; `revoke_requires_session` means a pre-session self-ban tried to revoke a license (only session-authenticated self-ban can revoke).
 - `session_expired` is also raised locally when the session runs out and is not renewed, and for a signed session with no time left. With `auto_renew`, a check-in answered `session_expired` renews the session (`POST /auth/renew`) instead of ending it.
 - `app_secret_required` (the app requires its app secret and the client sent none; never retried) has a longer message that says what to change: `app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement`. It is `str(exc)`, `error` in a `validate_license()` result, and the text of the plain `ValueError` from `self_ban()`. The code stays exactly `app_secret_required` in `exc.code`, `get_last_failure()["code"]` and `validate_license()`'s `code`: compare the code, never `str(exc)`. A renewal answered with it ends the session.
+- `kill_switch` (the app's owner switched the app off for its users) and `signed_out` ("sign out everywhere" on the license; a new `login()` works) are reported only from a refusal the server signed for this very request. Both are definitive. `exc.kill_switch_message` is the owner's text for the app's users, or `None`; a failed `validate_license()` carries it as `kill_switch_message` (the key is absent when there is none). An answer that carries either code without a valid signature is `unexpected_response` (transient) and ends no session.
 
 Heartbeat failure classification (`AuthForgeError.transient` / `is_transient_error()`):
-- **Fatal** (`DEFINITIVE_ERROR_CODES`, the only allowlist): `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, plus the `activate_offline()` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached` and `offline_file_rejected`. The SDK clears the stored session (as `logout()`) and stops check-ins before calling `on_failure`.
+- **Fatal** (`DEFINITIVE_ERROR_CODES`, the only allowlist): `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, `kill_switch`, `signed_out`, plus the `activate_offline()` codes `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached` and `offline_file_rejected`. The SDK clears the stored session (as `logout()`) and stops check-ins before calling `on_failure`.
 - **Transient**: everything else, including `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_<status>`, `unexpected_response` and unknown codes. The session is kept and the SDK checks in again next interval; once the session has run out, a transient failure renews it (`auto_renew`) and becomes a fatal `session_expired` when there is no renewal or it fails too.
 - A failed check-in is a verdict only if the body is a JSON object with `"status": "failed"` and a non-empty string `error`; any other failure body becomes `unexpected_response` (message includes the raw `status`/`error`).
 - `rate_limited` (or a 429 with no code) is retried after 2s then 5s; the 429 codes `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached` are not retried immediately. A request that got no HTTP response is sent once more after 2s. Every attempt carries a fresh nonce.
@@ -189,6 +190,19 @@ if client.login(license_key) and client.is_update_required():
 ```
 
 `on_message` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `message_state_path` names another one, and `message_state_path=""` writes none. `get_app_messages()` lists all current ones. `is_update_required()` is `None` when the SDK cannot tell (no session, or `app_version` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+
+### Kill switch (only when asked)
+
+The app's owner can switch the app off for everyone in the dashboard, with a short message. The SDK reports it; the app decides what to do:
+
+```python
+def on_failure(reason, exc):  # also called from the SDK's background thread
+    if getattr(exc, "code", None) == "kill_switch":
+        show_notice(exc.kill_switch_message or "This app is not available at the moment.")  # plain text
+        request_shutdown()  # the SDK never ends the process for this
+```
+
+It arrives at the next `login()`, refresh or renewal in the default mode (at most one session lifetime later), and within one `heartbeat_interval` with `online_heartbeat=True`. An offline file never learns of it.
 
 ### Graceful shutdown
 
@@ -277,6 +291,8 @@ If the main thread blocks instead of looping, `_thread.interrupt_main()` from th
 
 ## Do NOT
 
+- Do not render `exc.kill_switch_message` as HTML or Markdown, and do not exit before the user has seen it: it is plain text the app's owner wrote for them
+- Do not treat `unexpected_response` as the kill switch: an answer that claims `kill_switch` without a valid signature is a transient failure, and the SDK keeps the session
 - Do not render a message's `title` or `body` as HTML or Markdown: they are plain text
 - Do not end the app because of `is_update_required()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it: pass `app_secret=None`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing

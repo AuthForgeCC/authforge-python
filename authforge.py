@@ -26,6 +26,7 @@ from typing import (
     List,
     Mapping,
     Literal,
+    NamedTuple,
     Optional,
     Sequence,
     Set,
@@ -99,6 +100,10 @@ class ValidateLicenseFailure(TypedDict):
     # The message: the code, or the code's explanation (for a network failure
     # what the connection reported). For display and logs only.
     error: str
+    # For the code "kill_switch": the text the app's owner wrote for the
+    # app's users when switching the app off, from the refusal AuthForge
+    # signed. Plain text. Absent when there is none, and for every other code.
+    kill_switch_message: NotRequired[str]
 
 
 ValidateLicenseResult = Union[ValidateLicenseSuccess, ValidateLicenseFailure]
@@ -733,6 +738,9 @@ KNOWN_SERVER_ERRORS = {
     "malformed_request",
     "demo_quota_exceeded",
     "system_error",
+    # Only inside a refusal the server signed: see _SIGNED_ONLY_ERROR_CODES.
+    "kill_switch",
+    "signed_out",
     # POST /auth/offline/activate (self-serve offline activation).
     "offline_activation_disabled",
     "offline_activation_requires_perpetual",
@@ -744,7 +752,11 @@ KNOWN_SERVER_ERRORS = {
 }
 
 # Well-formed AuthForge verdicts that end the session. This is the only list
-# the classification uses: every other code is transient.
+# the classification uses: every other code is transient. ``kill_switch`` (the
+# app was switched off for its users) and ``signed_out`` ("sign out
+# everywhere" on the license) are reported only from a refusal the server
+# signed for the request at hand; an answer that carries either without a
+# valid signature is ``unexpected_response``, which is transient.
 DEFINITIVE_ERROR_CODES = frozenset(
     {
         "revoked",
@@ -757,6 +769,8 @@ DEFINITIVE_ERROR_CODES = frozenset(
         "invalid_app",
         "app_secret_required",
         "signature_mismatch",
+        "kill_switch",
+        "signed_out",
         "offline_activation_disabled",
         "offline_activation_requires_perpetual",
         "offline_activation_requires_seats",
@@ -794,6 +808,13 @@ TRANSIENT_ERROR_CODES = frozenset(
         "file_write_failed",
     }
 )
+# The codes of the kill switch and of "sign out everywhere". The server sends
+# them only inside a signed refusal, next to an unsigned code that older SDKs
+# know (``app_disabled``, ``session_expired``). They end a session, so this SDK
+# takes them from a refusal it has verified and from nowhere else: as the
+# unsigned ``error`` of an answer they are ``unexpected_response``.
+_SIGNED_ONLY_ERROR_CODES = frozenset({"kill_switch", "signed_out"})
+# Always used with fullmatch().
 _SERVER_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 # The same for the SDK's own checks of an answer, some of which name a field
 # in its spelling (missing_sessionToken).
@@ -808,6 +829,22 @@ _APP_SECRET_REQUIRED_MESSAGE = (
 )
 
 
+class _SignedFailure(NamedTuple):
+    """What :meth:`AuthForgeClient._read_signed_failure` found in an answer
+    whose unsigned status is not a success."""
+
+    # "unsigned": the answer has no signed part. "accepted": it has one that
+    # verifies and is this request's refusal. "rejected": it has one that is
+    # not.
+    kind: str
+    # accepted: the code the server signed.
+    code: str = ""
+    # accepted: the signed message, or None when the payload has none.
+    message: Optional[str] = None
+    # rejected: what was wrong, for the error's message.
+    reason: str = ""
+
+
 class AuthForgeError(ValueError):
     """A failure with a machine-readable ``code``: the server's error code
     (``revoked``, ``hwid_mismatch``, ...) or an SDK code (``network_error``,
@@ -815,11 +852,29 @@ class AuthForgeError(ValueError):
     which equals ``code`` for server errors, with two exceptions: a
     ``rate_limited`` the server explained (``rate_limited: <which limit>;
     retry in N seconds``), and ``app_secret_required``, which carries what to
-    change after the code (``app_secret_required: ...``)."""
+    change after the code (``app_secret_required: ...``). For ``kill_switch``
+    the text you wrote in the dashboard follows the code (``kill_switch:
+    <text>``), and ``kill_switch_message`` holds that text alone.
 
-    def __init__(self, code: str, message: Optional[str] = None) -> None:
+    ``kill_switch_message`` is the text the app's owner wrote for the app's
+    users when switching the app off, taken from the refusal AuthForge
+    signed: plain text of up to 200 characters. ``None`` when there is none,
+    and for every other code."""
+
+    def __init__(
+        self,
+        code: str,
+        message: Optional[str] = None,
+        *,
+        kill_switch_message: Optional[str] = None,
+    ) -> None:
         super().__init__(message if message is not None else code)
         self.code = code
+        self.kill_switch_message: Optional[str] = (
+            kill_switch_message
+            if isinstance(kill_switch_message, str) and kill_switch_message != ""
+            else None
+        )
 
     @property
     def transient(self) -> bool:
@@ -828,7 +883,9 @@ class AuthForgeError(ValueError):
 
     @property
     def fatal(self) -> bool:
-        """True when AuthForge definitively rejected the session or license."""
+        """True when AuthForge definitively rejected the session or license
+        (``code`` is in :data:`DEFINITIVE_ERROR_CODES`, which includes
+        ``kill_switch`` and ``signed_out``)."""
         return not self.transient
 
 
@@ -1374,7 +1431,13 @@ class AuthForgeClient:
         except Exception as exc:
             raise AuthForgeError("network_error", f"network_error: {exc}") from exc
         if not self._is_success_status(response_obj.get("status")):
-            raise self._heartbeat_verdict(response_obj)
+            # `body` holds the attempt that was answered (see _post_json).
+            raise self._heartbeat_verdict(
+                response_obj,
+                license_key=body["licenseKey"],
+                hwid=body["hwid"],
+                nonce=body["nonce"],
+            )
         file_text = response_obj.get("file")
         if not isinstance(file_text, str) or not file_text:
             raise AuthForgeError("unexpected_response", "unexpected_response: missing file")
@@ -1548,7 +1611,9 @@ class AuthForgeClient:
         Never raises for a failed validation and never calls ``on_failure``: a
         failure is ``{"valid": False, "code": ..., "error": ...}``, where
         ``code`` is the server's error code or an SDK code (``revoked``,
-        ``network_error``, ``timeout``, ...) and ``error`` the message."""
+        ``network_error``, ``timeout``, ...) and ``error`` the message. When
+        the code is ``kill_switch`` and the app's owner wrote a message for
+        the app's users, the failure also has ``kill_switch_message``."""
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
         try:
@@ -1593,7 +1658,15 @@ class AuthForgeClient:
                 result["license_label"] = parsed["license_label"]
             return result
         except Exception as exc:
-            return {"valid": False, "code": self._result_code(exc), "error": str(exc)}
+            failure: ValidateLicenseFailure = {
+                "valid": False,
+                "code": self._result_code(exc),
+                "error": str(exc),
+            }
+            kill_switch_message = exc.kill_switch_message if isinstance(exc, AuthForgeError) else None
+            if kill_switch_message is not None:
+                failure["kill_switch_message"] = kill_switch_message
+            return failure
 
     @staticmethod
     def _result_code(exc: Exception) -> str:
@@ -1809,8 +1882,9 @@ class AuthForgeClient:
 
     def _renew(self, generation: int, *, report_transient: bool) -> Optional[AuthForgeError]:
         """Renew a lapsed session with ``POST /auth/renew`` (one credit, as a
-        validate; it never binds a seat). The response is checked as a login
-        response is and replaces the session and both variable maps.
+        validate; it never binds a seat). The request shows the session token
+        it renews. The response is checked as a login response is and
+        replaces the session and both variable maps.
 
         Returns the failure to report, or ``None``. A definitive code ends
         the session with it. A transient failure keeps the session while its
@@ -1822,6 +1896,7 @@ class AuthForgeClient:
                 return None
             license_key = self._license_key
             hwid = self._hwid
+            session_token = self._session_token
         if not license_key:
             return self._session_expired_error(None)
         body: Dict[str, Any] = {
@@ -1831,6 +1906,12 @@ class AuthForgeClient:
             "hwid": hwid,
             "nonce": self._generate_nonce(),
         }
+        # The session being renewed, expired or not, exactly as held. After
+        # "sign out everywhere" the server renews only for a device that
+        # shows a session issued since then; without it every later renewal
+        # would be refused.
+        if session_token:
+            body["sessionToken"] = session_token
         if self.ttl_seconds is not None:
             body["ttlSeconds"] = self.ttl_seconds
         body.update(self._app_version_field())
@@ -1839,8 +1920,14 @@ class AuthForgeClient:
             if not self._is_success_status(response_obj.get("status")):
                 # Same rule as a check-in: only {"status": "failed", "error":
                 # "<code>"} is a verdict. A server without the route answers
-                # 404 with another body, which is transient.
-                raise self._heartbeat_verdict(response_obj)
+                # 404 with another body, which is transient. `body` holds the
+                # attempt that was answered (see _post_json).
+                raise self._heartbeat_verdict(
+                    response_obj,
+                    license_key=license_key,
+                    hwid=hwid,
+                    nonce=body["nonce"],
+                )
             self._apply_signed_response(
                 response_obj,
                 expected_nonce=str(body.get("nonce", "")).strip(),
@@ -2010,7 +2097,14 @@ class AuthForgeClient:
         # Network failures surface once, as heartbeat_failed / network_error.
         response_obj = self._post_json("/auth/heartbeat", body)
         if not self._is_success_status(response_obj.get("status")):
-            raise self._heartbeat_verdict(response_obj)
+            # A signed refusal of a check-in names the session's license key.
+            # `body` holds the attempt that was answered (see _post_json).
+            raise self._heartbeat_verdict(
+                response_obj,
+                license_key=license_key,
+                hwid=hwid,
+                nonce=body["nonce"],
+            )
         expected_nonce = str(body.get("nonce", "")).strip()
         # A check-in that signs a device or license key must sign this
         # session's (signature_mismatch otherwise, which ends the session).
@@ -2023,7 +2117,17 @@ class AuthForgeClient:
             expected_hwid=hwid,
         )
 
-    def _heartbeat_verdict(self, response_obj: Dict[str, Any]) -> AuthForgeError:
+    def _heartbeat_verdict(
+        self,
+        response_obj: Dict[str, Any],
+        *,
+        license_key: Optional[str],
+        hwid: Optional[str],
+        nonce: Optional[str],
+    ) -> AuthForgeError:
+        """The failure of a check-in, a renewal or an offline activation that
+        was not answered with a success. ``license_key``, ``hwid`` and
+        ``nonce`` are the request's, as for :meth:`_failure_from`."""
         # Only {"status": "failed", "error": "<code>"} is an AuthForge verdict.
         # Anything else (a proxy's JSON, a half-written body) must not be able
         # to end the session with a definitive code.
@@ -2035,10 +2139,118 @@ class AuthForgeClient:
             and isinstance(error, str)
             and error.strip()
         ):
-            return AuthForgeError(*self._server_failure(response_obj))
+            return self._failure_from(response_obj, license_key=license_key, hwid=hwid, nonce=nonce)
         return AuthForgeError(
             "unexpected_response",
             f"unexpected_response: status={status!r} error={error!r}",
+        )
+
+    def _failure_from(
+        self,
+        response_obj: Dict[str, Any],
+        *,
+        license_key: Optional[str],
+        hwid: Optional[str],
+        nonce: Optional[str],
+    ) -> AuthForgeError:
+        """The failure of an answer whose unsigned ``status`` is not a
+        success. ``license_key``, ``hwid`` and ``nonce`` are what the answer
+        has to be bound to: the ones this client sent in the request that was
+        answered (for a check-in, the license key of its session).
+
+        - No signed part (no ``payload``, no ``signature``): the unsigned
+          ``error``, as in every release before 3.2.0. The two codes that
+          only a signed refusal may carry are ``unexpected_response`` here.
+        - A signed part that verifies and is bound to this request: the code
+          inside it (``kill_switch``, ``signed_out``), and for the kill
+          switch the seller's message. The unsigned ``error`` beside it is
+          ignored.
+        - A signed part that does not verify, or that was signed for another
+          request, device, license or app, or that is no refusal:
+          ``unexpected_response``, a transient code. It is treated as an
+          answer that got damaged on the way, so it ends no session.
+        """
+        signed = self._read_signed_failure(response_obj, license_key=license_key, hwid=hwid, nonce=nonce)
+        if signed.kind == "accepted":
+            if signed.code == "kill_switch" and signed.message is not None:
+                return AuthForgeError(
+                    signed.code,
+                    f"{signed.code}: {signed.message}",
+                    kill_switch_message=signed.message,
+                )
+            return AuthForgeError(signed.code)
+        if signed.kind == "rejected":
+            return AuthForgeError("unexpected_response", f"unexpected_response: {signed.reason}")
+        code, message = self._server_failure(response_obj)
+        if code in _SIGNED_ONLY_ERROR_CODES:
+            return AuthForgeError(
+                "unexpected_response", f"unexpected_response: {code} without a signed refusal"
+            )
+        return AuthForgeError(code, message)
+
+    def _read_signed_failure(
+        self,
+        response_obj: Dict[str, Any],
+        *,
+        license_key: Optional[str],
+        hwid: Optional[str],
+        nonce: Optional[str],
+    ) -> _SignedFailure:
+        """Read the signed part of a refusal (the server's
+        public-auth/signed-failure.ts; the shared cases are in
+        ``signed_failure_vectors.json``). ``unsigned`` when the answer has
+        none, ``accepted`` with the code and the message when it verifies
+        and is this request's, ``rejected`` with the reason otherwise.
+
+        Accepted means all of: the signature over the payload text verifies
+        with one of this client's public keys; the payload is a JSON object
+        whose own ``status`` is exactly ``failed`` and whose ``error`` is a
+        code; its ``appId``, ``licenseKey`` and ``hwid`` are strings equal
+        to this client's app id and to the request's values; its ``nonce``
+        is the request's (a request that sent none, ``nonce=None``, accepts
+        only a payload that has none). The comparisons are exact. Nothing is
+        taken from a payload before its signature has verified.
+        """
+        payload = response_obj.get("payload")
+        signature = response_obj.get("signature")
+        if payload is None and signature is None:
+            return _SignedFailure("unsigned")
+        if not (isinstance(payload, str) and payload and isinstance(signature, str) and signature):
+            return _SignedFailure("rejected", reason="the refusal's signed part is incomplete")
+        try:
+            self._verify_signature(payload, signature)
+        except Exception:
+            return _SignedFailure("rejected", reason="the refusal's signature does not verify")
+        try:
+            signed = self._decode_payload_json(payload)
+        except Exception:
+            return _SignedFailure("rejected", reason="the signed payload is not a refusal")
+        status = signed.get("status")
+        code = signed.get("error")
+        if not (isinstance(status, str) and status == "failed"):
+            return _SignedFailure("rejected", reason="the signed payload is not a refusal")
+        if not (isinstance(code, str) and _SERVER_ERROR_CODE_RE.fullmatch(code)):
+            return _SignedFailure("rejected", reason="the signed payload is not a refusal")
+
+        def same(signed_value: Any, sent: Any) -> bool:
+            return isinstance(sent, str) and isinstance(signed_value, str) and signed_value == sent
+
+        if nonce is None:
+            nonce_matches = "nonce" not in signed
+        else:
+            nonce_matches = same(signed.get("nonce"), nonce)
+        if not (
+            same(signed.get("appId"), self.app_id)
+            and same(signed.get("licenseKey"), license_key)
+            and same(signed.get("hwid"), hwid)
+            and nonce_matches
+        ):
+            return _SignedFailure("rejected", reason="the signed refusal is not for this request")
+        message = signed.get("message")
+        return _SignedFailure(
+            "accepted",
+            code=code,
+            message=message if isinstance(message, str) and message != "" else None,
         )
 
     def _verify_stored_session(self) -> None:
@@ -2095,7 +2307,12 @@ class AuthForgeClient:
         received_mono = self._mono_now()
         status = response_obj.get("status")
         if not self._is_success_status(status):
-            raise AuthForgeError(*self._server_failure(response_obj))
+            raise self._failure_from(
+                response_obj,
+                license_key=expected_license_key,
+                hwid=expected_hwid,
+                nonce=expected_nonce,
+            )
 
         raw_payload_b64 = self._require_str(response_obj, "payload")
         signature = self._require_str(response_obj, "signature")

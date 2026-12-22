@@ -151,7 +151,7 @@ Tune `ttl_seconds` to set the session TTL (server default 24h, clamped to 1h to 
 
 ### Session renewal
 
-A session that has run out (the machine slept or was offline through its end, or a check-in was answered `session_expired`) is renewed with `POST /auth/renew`. The request carries the app id, license key, HWID and a fresh nonce (and the app secret when the client has one, and `ttl_seconds` and `app_version` when set), and the response is checked like a login response (signature, nonce, HWID and license key). A renewal replaces the session and both variable maps, so variables edited since login arrive with it, and it is silent: nothing reaches `on_failure`. It never takes a seat: a device whose seat was reset, or that is past a lowered seat count, gets `hwid_mismatch` and the session ends; only `login()` can take a free seat.
+A session that has run out (the machine slept or was offline through its end, or a check-in was answered `session_expired`) is renewed with `POST /auth/renew`. The request carries the app id, license key, HWID, a fresh nonce and the session token it renews (and the app secret when the client has one, and `ttl_seconds` and `app_version` when set), and the response is checked like a login response (signature, nonce, HWID and license key). A renewal replaces the session and both variable maps, so variables edited since login arrive with it, and it is silent: nothing reaches `on_failure`. It never takes a seat: a device whose seat was reset, or that is past a lowered seat count, gets `hwid_mismatch` and the session ends; only `login()` can take a free seat.
 
 A definitive answer ends the session with its code. A transient failure keeps the session while it has time left (reported as a transient `heartbeat_failed` with online check-ins, silent in default mode) and the next tick tries again; once the session has run out, it ends with `session_expired`. A server without the route answers 404, which counts as transient, so against an older deployment a session ends at the end of its TTL as before.
 
@@ -350,6 +350,48 @@ client = AuthForgeClient(**options, message_state_path="")
 
 With your own file the SDK writes nothing in the default folder; it creates the file, and its folder if it is missing. Without a file, a show-once message is delivered once per start.
 
+## Kill switch and sign out everywhere
+
+Two things you do in the dashboard reach a running copy of your app as a refusal that AuthForge signs:
+
+- **The kill switch** (the app's Settings, Danger zone; also the Developer API and the CLI) switches the app off for everyone who runs it, with an optional message of up to 200 characters for them. While it is on, every `login()`, `validate_license()`, renewal, check-in and `activate_offline()` fails with the code `kill_switch`.
+- **Sign out everywhere** on a license ends the sessions that were issued before it. Their next check-in or renewal fails with `signed_out`. The license stays active, and a new `login()` works.
+
+```python
+def on_failure(reason, exc):
+    code = getattr(exc, "code", None)
+    if code == "kill_switch":
+        # Your text from the dashboard, or None when you wrote none. Plain text.
+        show_notice(exc.kill_switch_message or "This app is not available at the moment.")
+        shut_down()  # your decision: the SDK does not end the process
+        return
+    if code == "signed_out":
+        show_login()  # the license is still active
+        return
+    # every other failure, as before
+
+client = AuthForgeClient(
+    app_id="YOUR_APP_ID",
+    app_secret=None,  # or your app secret, if your app requires it
+    public_key="YOUR_PUBLIC_KEY",
+    on_failure=on_failure,
+)
+```
+
+Both codes are definitive (`exc.fatal`): the session is cleared before `on_failure` runs, and `is_authenticated()` is `False`. **The SDK does not close your app**, as with every other failure; only `exit_on_failure=True` ends the process, and only when there is no `on_failure` or it raises. `on_failure` can run on the background thread, so signal your main thread from it (see [Background check failures](#background-check-failures)). `validate_license()` returns the code in `code` and your text in `kill_switch_message` (the key is absent when there is none); `activate_offline()` raises the error; `get_last_failure()["error"]` holds it after a failed `login()` or background check. `str(exc)` is `kill_switch`, followed by `: ` and your text when there is one.
+
+**When it arrives:**
+
+| Mode | The app learns of it |
+|---|---|
+| Default (grace period) | At the next `login()`, or when the session is refreshed or renewed: at most one session lifetime later (24 hours by default, 1 hour to 7 days with `ttl_seconds`) |
+| Online check-ins (`online_heartbeat=True`) | At the next check-in: within one `heartbeat_interval` (15 minutes by default) |
+| Offline license file (`login_from_file()`) | Never: the app makes no request |
+
+**What the SDK checks.** It reports `kill_switch` and `signed_out` only from a refusal whose Ed25519 signature verifies with your public key and whose signed content names this app, this license, this device and the nonce of this very request. An answer that looks like one but does not pass (changed on the way, recorded from an earlier request or another device, or the bare code with no signature) is `unexpected_response`, a transient code: it is treated like a failed connection and ends no session. Other refusals (`revoked`, `app_disabled` for a paused app, ...) are not signed by the server yet and are taken as before.
+
+A renewal sends the session token it renews, so that a device that logged in after a sign-out keeps renewing. SDKs before 3.2.0 see the two refusals as `app_disabled` and `session_expired`.
+
 ## Migrating from heartbeat_mode
 
 Earlier releases required `heartbeat_mode="LOCAL"` or `"SERVER"`. The argument is now optional and deprecated; it still works but emits a `DeprecationWarning`.
@@ -382,7 +424,7 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | Method | Returns | Description |
 |---|---|---|
 | `login(license_key)` | `bool` | Activates: validates the key online and stores the signed session (`sessionToken`, `expiresIn`, `appVariables`, `licenseVariables`) |
-| `validate_license(license_key)` | `ValidateLicenseResult` | Same `/auth/validate` + signatures as `login`; does not store session or start background checks; returns a dict with `valid` / `code` and **never** calls `on_failure` or `os._exit` |
+| `validate_license(license_key)` | `ValidateLicenseResult` | Same `/auth/validate` + signatures as `login`; does not store session or start background checks; returns a dict with `valid` / `code` (and `kill_switch_message` when the kill switch refused it with a message) and **never** calls `on_failure` or `os._exit` |
 | `self_ban(...)` | `dict` | Requests `/auth/selfban` to blacklist the HWID (and the IP with `blacklist_ip=True`) and optionally revoke (session-authenticated only). Raises `ValueError` on any failure (a network failure as `AuthForgeError` `network_error` / `timeout`); never calls `on_failure` or `os._exit` |
 | `login_from_file(path_or_text)` | `bool` | Authorizes from an offline `.authforge` file with no network; never starts background checks; failures go to `on_failure("offline_login_failed", …)` |
 | `activate_offline(license_key, path=None)` | `bool` | Self-serve offline activation: one online call returns a lifetime HWID-bound `.authforge` file, verified locally, written atomically to `path` and applied like `login_from_file`. Raises `AuthForgeError` on refusal; never calls `on_failure` or `os._exit` |
@@ -415,12 +457,12 @@ If authentication fails (activation rejected, check-in fails, signature mismatch
 
 `exit_on_failure=True` restores 2.0.1 exactly: a failure with no `on_failure`, or whose `on_failure` raises, **calls `os._exit(1)` to terminate the process**. `os._exit` skips all cleanup. `login_from_file()`, `validate_license()`, `activate_offline()` and `self_ban()` never end the process, with or without it.
 
-**`validate_license()`** does not trigger `on_failure` or `os._exit`: check `result["valid"]` and `result["code"]`. The code is the server's error code or an SDK code; a request that got no complete answer is `network_error`, or `timeout` when the time ran out. `result["error"]` is the message, for logs: after a network failure it says what the connection reported (`url_error: ...`). Up to 3.1.0 that text was in `code` as well.
+**`validate_license()`** does not trigger `on_failure` or `os._exit`: check `result["valid"]` and `result["code"]`. The code is the server's error code or an SDK code; a request that got no complete answer is `network_error`, or `timeout` when the time ran out. `result["error"]` is the message, for logs: after a network failure it says what the connection reported (`url_error: ...`). Up to 3.1.0 that text was in `code` as well. When the code is `kill_switch` and you wrote a message for your users, `result["kill_switch_message"]` holds it; the key is absent otherwise.
 
 **Response for another device or license.** `login()` and `validate_license()` require the signed response to name the HWID (or `hwid_override`) and license key they sent. One that names a different device or key, for example a response relayed through a proxy from someone else's license, fails the same way as a bad signature: `login()` calls `on_failure("login_failed", exc)` with an `AuthForgeError` whose `exc.code` is `signature_mismatch`, and `validate_license()` returns `code` `signature_mismatch`. The message is `signature_mismatch: signed response is for a different device or license`.
 
 Recognized server errors (`KNOWN_SERVER_ERRORS`):
-`invalid_app`, `app_secret_required`, `invalid_key`, `expired`, `revoked`, `hwid_mismatch`, `no_credits`, `app_burn_cap_reached`, `blocked`, `rate_limited`, `replay_detected`, `app_disabled`, `session_expired`, `revoke_requires_session`, `bad_request`, `malformed_request`, `demo_quota_exceeded`, `system_error`, and from `activate_offline()`: `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, plus the SDK code `offline_file_rejected`. Codes added to the server later are passed through unchanged.
+`invalid_app`, `app_secret_required`, `invalid_key`, `expired`, `revoked`, `hwid_mismatch`, `no_credits`, `app_burn_cap_reached`, `blocked`, `rate_limited`, `replay_detected`, `app_disabled`, `session_expired`, `revoke_requires_session`, `bad_request`, `malformed_request`, `demo_quota_exceeded`, `system_error`, `kill_switch` and `signed_out` (only from a signed refusal: see [Kill switch and sign out everywhere](#kill-switch-and-sign-out-everywhere)), and from `activate_offline()`: `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, plus the SDK code `offline_file_rejected`. Codes added to the server later are passed through unchanged.
 
 **`activate_offline()`** does not trigger `on_failure` or `os._exit` either: it raises `AuthForgeError` (see [Self-serve offline activation](#self-serve-offline-activation)).
 
@@ -444,7 +486,7 @@ A failed check-in only counts as an AuthForge verdict when the body is a JSON ob
 
 | Kind | Codes | What the SDK does |
 |---|---|---|
-| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound to the license, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (also raised locally when the session runs out and is not renewed), `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required` (the app requires its app secret and the client has none), `signature_mismatch` (plus the `activate_offline()`-only codes `offline_activation_*` and `offline_file_rejected`) | Clears the stored session (as `logout()` does) and stops background checks **before** calling `on_failure`, so the grace period cannot keep the app running on it. `on_failure` may call `login()` again. With `auto_renew`, a check-in answered `session_expired` renews the session instead (see [Session renewal](#session-renewal)). |
+| Fatal | `revoked`, `expired`, `hwid_mismatch` (the HWID is no longer bound to the license, for example after an HWID reset), `blocked` (HWID/IP blacklisted or not whitelisted), `session_expired` (also raised locally when the session runs out and is not renewed), `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required` (the app requires its app secret and the client has none), `signature_mismatch`, `kill_switch` and `signed_out` (see [Kill switch and sign out everywhere](#kill-switch-and-sign-out-everywhere)), plus the `activate_offline()`-only codes `offline_activation_*` and `offline_file_rejected` | Clears the stored session (as `logout()` does) and stops background checks **before** calling `on_failure`, so the grace period cannot keep the app running on it. `on_failure` may call `login()` again. With `auto_renew`, a check-in answered `session_expired` renews the session instead (see [Session renewal](#session-renewal)). |
 | Transient | Everything else: `network_error`, `timeout`, `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, every `http_error_<status>`, `invalid_json_response`, `unexpected_response`, `nonce_mismatch`, any unrecognized code | Keeps the session and checks in again on the next `heartbeat_interval`. Once the session has run out, a transient failure renews it (`auto_renew`), and is reported as a fatal `session_expired` when there is no renewal or the renewal fails too. |
 
 Transient failures keep checking in whether `on_failure` returns or raises. Without a callback, a transient failure prints `AuthForge: background check failed (<code>); retrying next interval` to stderr and check-ins continue; a fatal one, including the `session_expired` a transient failure becomes once the session has run out, ends the session and prints `AuthForge: session ended (<code>)` (or calls `os._exit(1)` with `exit_on_failure=True`). In default mode the refresh check-in and renewals report no transient failures at all: the next tick tries again. Network failures are reported once, with code `network_error` or `timeout`: as `heartbeat_failed` from check-ins and as `login_failed` from `login()`, never as a separate `network_error` reason. `activate_offline()` and `self_ban()` raise them as `AuthForgeError` instead.

@@ -907,6 +907,8 @@ class HeartbeatFailureTests(unittest.TestCase):
             "invalid_app",
             "app_secret_required",
             "signature_mismatch",
+            "kill_switch",
+            "signed_out",
             "offline_activation_disabled",
             "offline_activation_requires_perpetual",
             "offline_activation_requires_seats",
@@ -2102,6 +2104,9 @@ class _FakeAuthServer:
     are stamped with that clock and last ``lifetime`` seconds.
     """
 
+    # The kill switch message of refusal() unless it is given another.
+    MESSAGE = "This version has been withdrawn."
+
     def __init__(self) -> None:
         self._key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
         self.public_key = base64.b64encode(
@@ -2172,49 +2177,101 @@ class _FakeAuthServer:
             "nonce": body["nonce"],
         }
 
-    def _signed(self, payload: dict, overrides: dict) -> MagicMock:
-        payload.update(overrides)
-        payload = {k: v for k, v in payload.items() if v is not _OMIT}
+    def _sign(self, payload: dict, key=None) -> tuple:
+        """``(payload, signature)`` as the server sends them: the payload's
+        JSON in base64, and the signature over that base64 text."""
         payload_b64 = base64.b64encode(
             json.dumps(payload, separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
-        signature = base64.b64encode(self._key.sign(payload_b64.encode("utf-8"))).decode("ascii")
+        signature = (key or self._key).sign(payload_b64.encode("utf-8"))
+        return payload_b64, base64.b64encode(signature).decode("ascii")
+
+    def _signed(self, payload: dict, overrides: dict) -> MagicMock:
+        payload.update(overrides)
+        payload = {k: v for k, v in payload.items() if v is not _OMIT}
+        payload_b64, signature = self._sign(payload)
         return _urlopen_ok(
             {"status": "success", "payload": payload_b64, "signature": signature, "keyId": "k1"}
         )
 
-    def refusal(self, license_key: str, **outer):
-        """A scripted answer: the kill switch's signed refusal to the request,
-        as the server writes it (public-auth/signed-failure.ts). ``outer``
-        replaces unsigned fields of the answer, as someone between the app and
-        the server can; _OMIT drops one."""
+    @staticmethod
+    def _answer_with(http_status: int, obj: dict):
+        """The urlopen result for ``obj`` sent with ``http_status``: urllib
+        raises for an error status."""
+        if http_status >= 400:
+            raise _http_error(http_status, json.dumps(obj).encode("utf-8"))
+        return _urlopen_ok(obj)
+
+    def refusal(
+        self,
+        license_key: str,
+        *,
+        http_status: int = 200,
+        signed_error: str = "kill_switch",
+        message=MESSAGE,
+        edit=None,
+        signing_key=None,
+        **outer,
+    ):
+        """A scripted answer: a signed refusal to the request, as the server
+        writes it (public-auth/signed-failure.ts), the kill switch's unless
+        ``signed_error`` names another code. The real server answers 403 (401
+        for a sign-out); ``http_status`` says which status this one has.
+        ``message=None`` leaves the message out, ``edit`` changes the payload
+        before it is signed, and ``signing_key`` signs with another key.
+        ``outer`` replaces unsigned fields of the answer, as someone between
+        the app and the server can; _OMIT drops one."""
 
         def answer(request):
             body = json.loads(request.data.decode("utf-8"))
-            payload = {
-                "status": "failed",
-                "error": "kill_switch",
-                "message": "This version has been withdrawn.",
-                "appId": body["appId"],
-                "licenseKey": license_key,
-                "hwid": body["hwid"],
-                "nonce": body["nonce"],
-                "timestamp": "2026-12-15T12:00:00.000Z",
-                "requestId": "00000000-0000-4000-8000-000000000001",
-            }
-            payload_b64 = base64.b64encode(
-                json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            ).decode("ascii")
-            signature = base64.b64encode(self._key.sign(payload_b64.encode("utf-8"))).decode("ascii")
+            payload = {"status": "failed", "error": signed_error}
+            if message is not None:
+                payload["message"] = message
+            payload.update(
+                {
+                    "appId": body["appId"],
+                    "licenseKey": license_key,
+                    "hwid": body["hwid"],
+                    "nonce": body["nonce"],
+                    "timestamp": "2026-12-15T12:00:00.000Z",
+                    "requestId": "00000000-0000-4000-8000-000000000001",
+                }
+            )
+            if edit is not None:
+                payload = edit(payload)
+            payload_b64, signature = self._sign(payload, signing_key)
             unsigned = {
                 "status": "failed",
-                "error": "app_disabled",
+                # What an SDK before 3.2.0 reads.
+                "error": "session_expired" if signed_error == "signed_out" else "app_disabled",
                 "payload": payload_b64,
                 "signature": signature,
                 "keyId": "k1",
             }
             unsigned.update(outer)
-            return _urlopen_ok({k: v for k, v in unsigned.items() if v is not _OMIT})
+            return self._answer_with(http_status, {k: v for k, v in unsigned.items() if v is not _OMIT})
+
+        return answer
+
+    def session_in_a_failure(self, license_key: str, http_status: int = 403):
+        """A scripted answer: a genuine signed session for the request, put
+        into an answer that says ``failed`` / ``app_disabled``."""
+
+        def answer(request):
+            body = json.loads(request.data.decode("utf-8"))
+            payload = self._session_fields(body)
+            payload.update(hwid=body["hwid"], licenseKey=license_key)
+            payload_b64, signature = self._sign(payload)
+            return self._answer_with(
+                http_status,
+                {
+                    "status": "failed",
+                    "error": "app_disabled",
+                    "payload": payload_b64,
+                    "signature": signature,
+                    "keyId": "k1",
+                },
+            )
 
         return answer
 
@@ -2919,6 +2976,669 @@ class SignedRefusalTests(_FakeServerTestCase):
                 self.assertEqual(client.get_session_data(), session_data)
 
 
+class KillSwitchTests(_FakeServerTestCase):
+    """P1-21b (AuthForge issue #110): the kill switch and "sign out
+    everywhere". The server signs these two refusals; the shared cases come
+    from the platform's tests/fixtures/signed-failure-vectors.json, copied
+    unchanged. Clocks and ticks are driven by hand, as in SessionRenewalTests.
+    """
+
+    MESSAGE = _FakeAuthServer.MESSAGE
+    OTHER_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32, 64)))
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sleep = _patch_sdk_sleep(self)
+        self.clock = {"wall": 1_900_000_000.0, "mono": 1_000.0, "server": 1_900_000_000.0}
+        self.server.clock = lambda: self.clock["server"]
+        path = Path(__file__).resolve().parent / "signed_failure_vectors.json"
+        with path.open(encoding="utf-8") as handle:
+            self.vectors = json.load(handle)
+
+    def _client(self, **overrides) -> AuthForgeClient:
+        overrides.setdefault("heartbeat_interval", 60)
+        # A closed local port: nothing leaves the machine even without the fake.
+        overrides.setdefault("api_base_url", "http://127.0.0.1:9")
+        overrides.setdefault("hwid_override", "kill-switch-device")
+        client = self._make_client(**overrides)
+        client._wall_clock = lambda: self.clock["wall"]
+        client._monotonic_clock = lambda: self.clock["mono"]
+        client._start_heartbeat_once = lambda: None
+        return client
+
+    def _advance(self, seconds: float) -> None:
+        for name in ("wall", "mono", "server"):
+            self.clock[name] += seconds
+
+    def _codes(self) -> list:
+        return [(reason, getattr(exc, "code", exc)) for reason, exc in self.failures]
+
+    def _vector_client(self, request: dict, api_base_url: str = "http://127.0.0.1:9") -> AuthForgeClient:
+        return AuthForgeClient(
+            request["appId"],
+            None,
+            self.vectors["publicKey"],
+            api_base_url=api_base_url,
+            hwid_override=request["hwid"],
+        )
+
+    # The shared vectors ---------------------------------------------------
+
+    def test_every_vector_verifies_and_is_accepted_exactly_as_the_file_says(self) -> None:
+        cases = self.vectors["cases"]
+        self.assertEqual(len(cases), 11)
+        self.assertEqual(len({case["id"] for case in cases}), 11)
+        for case in cases:
+            with self.subTest(case=case["id"]):
+                request, response = case["request"], case["response"]
+                client = self._vector_client(request)
+                verifies = False
+                if isinstance(response.get("payload"), str) and isinstance(response.get("signature"), str):
+                    try:
+                        client._verify_signature(response["payload"], response["signature"])
+                        verifies = True
+                    except ValueError:
+                        verifies = False
+                self.assertIs(verifies, case["shouldVerify"])
+
+                sent = dict(
+                    license_key=request["licenseKey"], hwid=request["hwid"], nonce=request.get("nonce")
+                )
+                read = client._read_signed_failure(response, **sent)
+                failure = client._failure_from(response, **sent)
+                self.assertIs(type(failure), authforge.AuthForgeError)
+                self.assertIs(read.kind == "accepted", case["shouldAccept"])
+                if case["shouldAccept"]:
+                    expect = case["expect"]
+                    self.assertEqual(read.code, expect["error"])
+                    self.assertEqual(read.message, expect.get("message"))
+                    self.assertEqual(failure.code, expect["error"])
+                    self.assertTrue(failure.fatal)
+                    self.assertEqual(failure.kill_switch_message, expect.get("message"))
+                    text = expect["error"] + (f": {expect['message']}" if "message" in expect else "")
+                    self.assertEqual(str(failure), text)
+                elif "payload" not in response:
+                    # No signed part: the unsigned code, as before 3.2.0.
+                    self.assertEqual(read.kind, "unsigned")
+                    self.assertEqual(failure.code, response["error"])
+                    self.assertEqual(str(failure), response["error"])
+                    self.assertIsNone(failure.kill_switch_message)
+                else:
+                    # A signed part that is not this request's refusal: a
+                    # transient failure, never the kill switch and never the
+                    # unsigned code.
+                    self.assertEqual(read.kind, "rejected")
+                    self.assertEqual((read.code, read.message), ("", None))
+                    self.assertEqual(failure.code, "unexpected_response")
+                    self.assertTrue(failure.transient)
+                    self.assertIsNone(failure.kill_switch_message)
+                    self.assertEqual(str(failure), f"unexpected_response: {read.reason}")
+                    self.assertNotIn("attacker", str(failure))
+        self.assertEqual(self.server.requests, [])
+
+    def test_the_vectors_through_validate_license_against_a_local_server(self) -> None:
+        # A real HTTP server on 127.0.0.1 in place of the in-process fake,
+        # with the statuses the real server uses.
+        urlopen = patch("authforge.urllib.request.urlopen", _REAL_URLOPEN)
+        urlopen.start()
+        self.addCleanup(urlopen.stop)
+        _direct_to_local_servers(self)
+        for case in self.vectors["cases"]:
+            with self.subTest(case=case["id"]):
+                request, response = case["request"], case["response"]
+                status = 401 if response["error"] == "session_expired" else 403
+                local = _RecordingServer(lambda _path, _body: (status, response))
+                self.addCleanup(local.close)
+                client = self._vector_client(request, local.base_url)
+                # The SDK sends a nonce with every request, so the case
+                # without one is sent with a nonce and must then be refused
+                # as not this request's.
+                nonce = request.get("nonce", "00000000000000000000000000000000")
+                with patch.object(AuthForgeClient, "_generate_nonce", return_value=nonce):
+                    result = client.validate_license(request["licenseKey"])
+                self.assertEqual(len(local.requests), 1)
+                path, body = local.requests[0]
+                self.assertEqual(path, "/auth/validate")
+                self.assertEqual(
+                    body,
+                    {
+                        "appId": request["appId"],
+                        "licenseKey": request["licenseKey"],
+                        "hwid": request["hwid"],
+                        "nonce": nonce,
+                    },
+                )
+                accepted = case["shouldAccept"] and "nonce" in request
+                if accepted:
+                    expected = case["expect"]["error"]
+                    message = case["expect"].get("message")
+                elif "payload" not in response:
+                    expected, message = response["error"], None
+                else:
+                    expected, message = "unexpected_response", None
+                self.assertIs(result["valid"], False)
+                self.assertEqual(result["code"], expected)
+                self.assertEqual(result.get("kill_switch_message"), message)
+                self.assertEqual("kill_switch_message" in result, message is not None)
+                if accepted:
+                    self.assertEqual(result["error"], expected + (f": {message}" if message else ""))
+                self.assertFalse(client.is_authenticated())
+        self.assertEqual(self.server.requests, [], "nothing went through the in-process fake")
+
+    # The reader -------------------------------------------------------------
+
+    def test_the_reader_compares_exactly_and_takes_nothing_unsigned(self) -> None:
+        client = self._client(hwid_override="device-1")
+        sent = dict(license_key=self.LICENSE_KEY, hwid="device-1", nonce="nonce-0001")
+        base = {
+            "status": "failed",
+            "error": "kill_switch",
+            "message": self.MESSAGE,
+            "appId": "app-id",
+            "licenseKey": self.LICENSE_KEY,
+            "hwid": "device-1",
+            "nonce": "nonce-0001",
+        }
+
+        def read(signed, request=sent, /, **outer):
+            payload_b64, signature = self.server._sign(signed)
+            answer = {"status": "failed", "error": "app_disabled", "payload": payload_b64, "signature": signature}
+            answer.update(outer)
+            answer = {k: v for k, v in answer.items() if v is not _OMIT}
+            return client._read_signed_failure(answer, **request)
+
+        def without(*names) -> dict:
+            return {k: v for k, v in base.items() if k not in names}
+
+        accepted = read(base)
+        self.assertEqual(
+            (accepted.kind, accepted.code, accepted.message, accepted.reason),
+            ("accepted", "kill_switch", self.MESSAGE, ""),
+        )
+        # The unsigned code beside the signed part is not looked at.
+        for unsigned in ("revoked", "kill_switch", "", 7, None, _OMIT):
+            self.assertEqual(read(base, error=unsigned).kind, "accepted", unsigned)
+
+        # The message: a non-empty string or none.
+        for value in ("", None, 7, ["text"], {"text": 1}, True):
+            got = read({**base, "message": value})
+            self.assertEqual((got.kind, got.message), ("accepted", None), repr(value))
+        self.assertIsNone(read(without("message")).message)
+        self.assertEqual(read({**base, "message": "a\nb \u00e9 \U0001F600"}).message, "a\nb \u00e9 \U0001F600")
+
+        not_a_refusal = "the signed payload is not a refusal"
+        not_this_request = "the signed refusal is not for this request"
+        rejected = [
+            ("status FAILED", {**base, "status": "FAILED"}, not_a_refusal),
+            ("status with a space", {**base, "status": "failed "}, not_a_refusal),
+            ("status true", {**base, "status": True}, not_a_refusal),
+            ("no status", without("status"), not_a_refusal),
+            ("no code", without("error"), not_a_refusal),
+            ("code null", {**base, "error": None}, not_a_refusal),
+            ("code a number", {**base, "error": 7}, not_a_refusal),
+            ("code empty", {**base, "error": ""}, not_a_refusal),
+            ("code in capitals", {**base, "error": "Kill_Switch"}, not_a_refusal),
+            ("code with a space", {**base, "error": "kill_switch "}, not_a_refusal),
+            ("code with a line break", {**base, "error": "kill_switch\n"}, not_a_refusal),
+            ("code starting with a digit", {**base, "error": "1kill"}, not_a_refusal),
+            ("code of 65 characters", {**base, "error": "k" * 65}, not_a_refusal),
+            ("another app", {**base, "appId": "app-id2"}, not_this_request),
+            ("app id in capitals", {**base, "appId": "APP-ID"}, not_this_request),
+            ("no app id", without("appId"), not_this_request),
+            ("app id null", {**base, "appId": None}, not_this_request),
+            ("another license", {**base, "licenseKey": "AF-TEST-0002"}, not_this_request),
+            ("license in small letters", {**base, "licenseKey": self.LICENSE_KEY.lower()}, not_this_request),
+            ("license with a space", {**base, "licenseKey": self.LICENSE_KEY + " "}, not_this_request),
+            ("no license", without("licenseKey"), not_this_request),
+            ("license a list", {**base, "licenseKey": [self.LICENSE_KEY]}, not_this_request),
+            ("another device", {**base, "hwid": "device-2"}, not_this_request),
+            ("device in capitals", {**base, "hwid": "DEVICE-1"}, not_this_request),
+            ("no device", without("hwid"), not_this_request),
+            ("device a number", {**base, "hwid": 1}, not_this_request),
+            ("another nonce", {**base, "nonce": "nonce-0002"}, not_this_request),
+            ("nonce with a space", {**base, "nonce": " nonce-0001"}, not_this_request),
+            ("no nonce", without("nonce"), not_this_request),
+            ("nonce null", {**base, "nonce": None}, not_this_request),
+            ("nonce a number", {**base, "nonce": 1}, not_this_request),
+        ]
+        for label, payload, reason in rejected:
+            got = read(payload)
+            self.assertEqual((got.kind, got.reason, got.code, got.message), ("rejected", reason, "", None), label)
+        self.assertEqual(read({**base, "error": "k" * 64}).kind, "accepted")
+
+        # A request that carried no nonce accepts only a payload without one.
+        no_nonce = dict(sent, nonce=None)
+        self.assertEqual(read(without("nonce"), no_nonce).kind, "accepted")
+        for value in ("nonce-0001", "", None):
+            got = read({**base, "nonce": value}, no_nonce)
+            self.assertEqual((got.kind, got.reason), ("rejected", not_this_request), repr(value))
+        # A request without a license key or a device has no refusal of its own.
+        for request in (dict(sent, license_key=None), dict(sent, hwid=None)):
+            self.assertEqual(read(base, request).reason, not_this_request)
+        self.assertEqual(read({**base, "licenseKey": None}, dict(sent, license_key=None)).kind, "rejected")
+
+        # The signed part itself.
+        incomplete = "the refusal's signed part is incomplete"
+        for label, outer in (
+            ("no signature", {"signature": _OMIT}),
+            ("signature null", {"signature": None}),
+            ("signature empty", {"signature": ""}),
+            ("signature a number", {"signature": 7}),
+            ("no payload", {"payload": _OMIT}),
+            ("payload null", {"payload": None}),
+            ("payload empty", {"payload": ""}),
+            ("payload a number", {"payload": 7}),
+            ("payload an object", {"payload": dict(base)}),
+        ):
+            got = read(base, **outer)
+            self.assertEqual((got.kind, got.reason), ("rejected", incomplete), label)
+        for outer in ({"payload": _OMIT, "signature": _OMIT}, {"payload": None, "signature": None}):
+            self.assertEqual(read(base, **outer), authforge._SignedFailure("unsigned"))
+
+        does_not_verify = "the refusal's signature does not verify"
+        payload_b64, signature = self.server._sign(base)
+        _other_payload, other_signature = self.server._sign(base, self.OTHER_KEY)
+        for label, changes in (
+            ("another key", {"signature": other_signature}),
+            ("not base64", {"signature": "not base64 !"}),
+            ("not ASCII", {"signature": "\u00e9" * 88}),
+            ("too short", {"signature": signature[:40]}),
+            ("the payload with a space", {"payload": payload_b64 + " "}),
+            ("the payload with half an emoji", {"payload": payload_b64 + "\ud83d"}),
+            ("another payload", {"payload": self.server._sign({**base, "message": "Other."})[0]}),
+        ):
+            answer = {"status": "failed", "error": "app_disabled", "payload": payload_b64, "signature": signature}
+            answer.update(changes)
+            got = client._read_signed_failure(answer, **sent)
+            self.assertEqual((got.kind, got.reason), ("rejected", does_not_verify), label)
+
+        # Signed, but no JSON object.
+        for label, text in (("a number", b"7"), ("a list", b'["failed"]'), ("no JSON", b"failed"), ("not UTF-8", b"\xff")):
+            raw = base64.b64encode(text).decode("ascii")
+            answer = {
+                "status": "failed",
+                "error": "app_disabled",
+                "payload": raw,
+                "signature": base64.b64encode(self.server._key.sign(raw.encode("utf-8"))).decode("ascii"),
+            }
+            got = client._read_signed_failure(answer, **sent)
+            self.assertEqual((got.kind, got.reason), ("rejected", not_a_refusal), label)
+        self.assertEqual(self.server.requests, [])
+
+    def test_the_two_codes_are_never_taken_from_an_unsigned_answer(self) -> None:
+        client = self._client()
+        sent = dict(license_key=self.LICENSE_KEY, hwid=client.get_hwid(), nonce="nonce-0001")
+        for code in ("kill_switch", "signed_out"):
+            for answer in (
+                {"status": "failed", "error": code},
+                {"status": "failed", "error": f"  {code.upper()} "},
+                {"status": "failed", "error": code, "message": self.MESSAGE},
+                {"status": "failed", "error": code, "payload": None, "signature": None},
+                # A status that names the code, with no error beside it.
+                {"status": code},
+            ):
+                with self.subTest(answer=answer):
+                    failure = client._failure_from(answer, **sent)
+                    self.assertEqual(failure.code, "unexpected_response")
+                    self.assertEqual(str(failure), f"unexpected_response: {code} without a signed refusal")
+                    self.assertTrue(failure.transient)
+                    self.assertIsNone(failure.kill_switch_message)
+        # Every other unsigned code is read as before.
+        for code, fatal in (("app_disabled", True), ("session_expired", True), ("revoked", True), ("system_error", False)):
+            failure = client._failure_from({"status": "failed", "error": code}, **sent)
+            self.assertEqual((failure.code, str(failure), failure.fatal), (code, code, fatal))
+            self.assertIsNone(failure.kill_switch_message)
+        explained = client._failure_from({"status": "failed", "error": "app_secret_required"}, **sent)
+        self.assertEqual(str(explained), APP_SECRET_REQUIRED_MESSAGE)
+
+    def test_the_two_codes_are_known_and_definitive(self) -> None:
+        for code in ("kill_switch", "signed_out"):
+            self.assertIn(code, authforge.KNOWN_SERVER_ERRORS)
+            self.assertIn(code, authforge.DEFINITIVE_ERROR_CODES)
+            self.assertNotIn(code, authforge.TRANSIENT_ERROR_CODES)
+            self.assertFalse(authforge.is_transient_error(code))
+            error = authforge.AuthForgeError(code)
+            self.assertTrue(error.fatal)
+            self.assertEqual(str(error), code)
+            self.assertIsNone(error.kill_switch_message)
+        self.assertEqual(authforge._SIGNED_ONLY_ERROR_CODES, {"kill_switch", "signed_out"})
+        # The message is a non-empty string or None, on every error.
+        self.assertIsNone(authforge.AuthForgeError("revoked").kill_switch_message)
+        self.assertIsNone(authforge.AuthForgeError("kill_switch", "kill_switch", kill_switch_message="").kill_switch_message)
+        self.assertIsNone(authforge.AuthForgeError("kill_switch", kill_switch_message=7).kill_switch_message)
+        self.assertEqual(
+            authforge.AuthForgeError("kill_switch", "kill_switch: Closed.", kill_switch_message="Closed.").kill_switch_message,
+            "Closed.",
+        )
+
+    # A forged answer ----------------------------------------------------------
+
+    def test_a_kill_switch_answer_that_is_not_this_requests_signed_refusal_never_ends_a_session(self) -> None:
+        key = self.LICENSE_KEY
+        server = self.server
+
+        def drop(name):
+            return lambda payload: {k: v for k, v in payload.items() if k != name}
+
+        def change(name, value):
+            return lambda payload: {**payload, name: value}
+
+        cases = (
+            ("signed with another key", lambda: server.refusal(key, http_status=403, signing_key=self.OTHER_KEY)),
+            ("for another device", lambda: server.refusal(key, http_status=403, edit=change("hwid", "other-hwid"))),
+            ("for another license", lambda: server.refusal("OTHER-KEY", http_status=403)),
+            ("for another app", lambda: server.refusal(key, http_status=403, edit=change("appId", "other-app"))),
+            ("no nonce in the payload", lambda: server.refusal(key, http_status=403, edit=drop("nonce"))),
+            ("another request's nonce", lambda: server.refusal(key, http_status=403, edit=change("nonce", "0" * 32))),
+            ("signed status is FAILED", lambda: server.refusal(key, http_status=403, edit=change("status", "FAILED"))),
+            ("no code in the payload", lambda: server.refusal(key, http_status=403, edit=drop("error"))),
+            ("payload without a signature", lambda: server.refusal(key, http_status=403, signature=_OMIT)),
+            ("signature without a payload", lambda: server.refusal(key, http_status=403, payload=_OMIT)),
+            ("payload that is a number", lambda: server.refusal(key, http_status=403, payload=7)),
+            ("unsigned code kill_switch", lambda: _failed_http(403, "kill_switch")),
+            ("unsigned code signed_out", lambda: _failed_http(401, "signed_out")),
+            ("unsigned code KILL_SWITCH", lambda: _failed_http(403, " KILL_SWITCH ")),
+            ("a session payload in a failure", lambda: server.session_in_a_failure(key)),
+            ("sign-out signed with another key", lambda: server.refusal(
+                key, http_status=401, signed_error="signed_out", message=None, signing_key=self.OTHER_KEY
+            )),
+            ("sign-out for another device", lambda: server.refusal(
+                key, http_status=401, signed_error="signed_out", message=None, edit=change("hwid", "other-hwid")
+            )),
+        )
+        for label, forged in cases:
+            for refused in ("/auth/heartbeat", "/auth/renew"):
+                with self.subTest(case=label, path=refused):
+                    self.failures.clear()
+                    server.requests.clear()
+                    server.scripted.clear()
+                    client = self._client(online_heartbeat=True)
+                    self.assertTrue(client.login(key))
+                    session_token = client._session_token
+                    session_data = client.get_session_data()
+                    variables = (client.get_app_variables(), client.get_license_variables())
+                    self._advance(60)
+                    if refused == "/auth/renew":
+                        server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+                    server.scripted[refused] = [forged()]
+                    self.assertTrue(client._heartbeat_tick(), "the background checks go on")
+                    self.assertEqual(server.paths()[-1], refused)
+                    self.assertEqual(server.scripted[refused], [])
+                    self.assertEqual(self._codes(), [("heartbeat_failed", "unexpected_response")])
+                    exc = self.failures[0][1]
+                    self.assertIs(type(exc), authforge.AuthForgeError)
+                    self.assertTrue(exc.transient)
+                    self.assertIsNone(exc.kill_switch_message)
+                    self.assertNotIn(self.MESSAGE, str(exc))
+                    last = client.get_last_failure()
+                    self.assertEqual((last["reason"], last["code"]), ("heartbeat_failed", "unexpected_response"))
+                    self.assertIs(last["error"], exc)
+                    self.assertTrue(client.is_authenticated())
+                    self.assertEqual(client.get_session_kind(), "online")
+                    self.assertEqual(client._session_token, session_token)
+                    self.assertEqual(client.get_session_data(), session_data)
+                    self.assertEqual((client.get_app_variables(), client.get_license_variables()), variables)
+                    # The next check-in shows the same session.
+                    self._advance(60)
+                    self.assertTrue(client._heartbeat_tick())
+                    self.assertEqual(server.paths()[-1], "/auth/heartbeat")
+                    self.assertEqual(server.bodies()[-1]["sessionToken"], session_token)
+                    self.assertEqual(len(self.failures), 1)
+                    client.logout()
+        self.sleep.assert_not_called()
+
+    def test_an_unsigned_app_disabled_at_a_check_in_still_ends_the_session(self) -> None:
+        # The limit of the test above: an answer with no signed part at all
+        # still carries the codes that ended a session before 3.2.0 (a pause,
+        # an owner ban).
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(403, "app_disabled")]
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self._codes(), [("heartbeat_failed", "app_disabled")])
+        self.assertTrue(self.failures[0][1].fatal)
+        self.assertIsNone(self.failures[0][1].kill_switch_message)
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client._session_token)
+
+    # The kill switch ------------------------------------------------------------
+
+    def test_the_kill_switch_is_reported_with_its_code_and_message_and_the_sdk_does_not_exit_unless_asked_to(
+        self,
+    ) -> None:
+        key = self.LICENSE_KEY
+        text = f"kill_switch: {self.MESSAGE}"
+        for label, overrides, exits in (
+            ("a failure callback", {}, 0),
+            ("no failure callback", {"on_failure": None}, 0),
+            ("exit_on_failure with a callback", {"exit_on_failure": True}, 0),
+            # 2.0.1's behaviour, only for an app that asks for it.
+            ("exit_on_failure and no callback", {"exit_on_failure": True, "on_failure": None}, 3),
+        ):
+            with self.subTest(case=label):
+                self.failures.clear()
+                self.server.requests.clear()
+                self.server.scripted.clear()
+                with_callback = "on_failure" not in overrides
+                stderr = io.StringIO()
+                with patch("authforge.os._exit") as exit_mock, patch("authforge.sys.stderr", stderr):
+                    client = self._client(online_heartbeat=True, **overrides)
+
+                    def assert_killed(reason: str) -> None:
+                        self.assertFalse(client.is_authenticated())
+                        self.assertIsNone(client.get_session_kind())
+                        self.assertIsNone(client._session_token)
+                        last = client.get_last_failure()
+                        self.assertEqual((last["reason"], last["code"]), (reason, "kill_switch"))
+                        error = last["error"]
+                        self.assertIs(type(error), authforge.AuthForgeError)
+                        self.assertEqual(error.code, "kill_switch")
+                        self.assertEqual(error.kill_switch_message, self.MESSAGE)
+                        self.assertEqual(str(error), text)
+                        self.assertTrue(error.fatal)
+
+                    # A check-in.
+                    self.assertTrue(client.login(key))
+                    self._advance(60)
+                    self.server.scripted["/auth/heartbeat"] = [self.server.refusal(key, http_status=403)]
+                    self.assertFalse(client._heartbeat_tick())
+                    self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
+                    assert_killed("heartbeat_failed")
+                    # A login.
+                    self.server.scripted["/auth/validate"] = [self.server.refusal(key, http_status=403)]
+                    self.assertFalse(client.login(key))
+                    assert_killed("login_failed")
+                    # A renewal, after a check-in answered session_expired.
+                    self.assertTrue(client.login(key))
+                    self._advance(60)
+                    self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+                    self.server.scripted["/auth/renew"] = [self.server.refusal(key, http_status=403)]
+                    self.assertFalse(client._heartbeat_tick())
+                    self.assertEqual(
+                        self.server.paths()[2:],
+                        ["/auth/validate", "/auth/validate", "/auth/heartbeat", "/auth/renew"],
+                    )
+                    heartbeat_body, renew_body = self.server.bodies()[-2:]
+                    self.assertIsInstance(renew_body["sessionToken"], str)
+                    self.assertEqual(renew_body["sessionToken"], heartbeat_body["sessionToken"])
+                    assert_killed("heartbeat_failed")
+                    # Nothing is sent after the session ended.
+                    self._advance(60)
+                    self.assertFalse(client._heartbeat_tick())
+                    self.assertEqual(len(self.server.requests), 6)
+
+                    self.assertEqual([call.args for call in exit_mock.call_args_list], [(1,)] * exits)
+                if with_callback:
+                    self.assertEqual(
+                        self._codes(),
+                        [
+                            ("heartbeat_failed", "kill_switch"),
+                            ("login_failed", "kill_switch"),
+                            ("heartbeat_failed", "kill_switch"),
+                        ],
+                    )
+                    for _reason, exc in self.failures:
+                        self.assertEqual(exc.kill_switch_message, self.MESSAGE)
+                        self.assertEqual(str(exc), text)
+                    self.assertEqual(stderr.getvalue(), "")
+                else:
+                    self.assertEqual(self.failures, [])
+                    # Without a callback and without the exit, the end of the
+                    # session is said once on stderr, as for every other code.
+                    said = "" if exits else "AuthForge: session ended (kill_switch)\n" * 2
+                    self.assertEqual(stderr.getvalue(), said)
+        self.sleep.assert_not_called()
+
+    def test_the_kill_switch_in_the_default_mode_arrives_at_the_refresh_and_at_the_renewal(self) -> None:
+        key = self.LICENSE_KEY
+        for label, seconds, path in (("the refresh", 3000, "/auth/heartbeat"), ("the renewal", 3600, "/auth/renew")):
+            with self.subTest(at=label):
+                self.failures.clear()
+                self.server.requests.clear()
+                client = self._client()
+                self.assertTrue(client.login(key))
+                self._advance(seconds)
+                self.server.scripted[path] = [self.server.refusal(key, http_status=403, message=None)]
+                self.assertFalse(client._heartbeat_tick())
+                self.assertEqual(self.server.paths(), ["/auth/validate", path])
+                self.assertEqual(self._codes(), [("heartbeat_failed", "kill_switch")])
+                exc = self.failures[0][1]
+                # No message was written: the code alone.
+                self.assertEqual(str(exc), "kill_switch")
+                self.assertIsNone(exc.kill_switch_message)
+                self.assertIsNone(client.get_session_kind())
+
+    def test_validate_license_and_activate_offline_report_the_kill_switch(self) -> None:
+        key = self.LICENSE_KEY
+        message = "Closed for maintenance.\nBack on Monday."
+        client = self._client()
+        self.server.scripted["/auth/validate"] = [self.server.refusal(key, http_status=403, message=message)]
+        self.server.scripted["/auth/offline/activate"] = [
+            self.server.refusal(key, http_status=403, message=message)
+        ]
+        self.assertEqual(
+            client.validate_license(key),
+            {
+                "valid": False,
+                "code": "kill_switch",
+                "error": f"kill_switch: {message}",
+                "kill_switch_message": message,
+            },
+        )
+        with self.assertRaises(authforge.AuthForgeError) as ctx:
+            client.activate_offline(key)
+        self.assertEqual(ctx.exception.code, "kill_switch")
+        self.assertTrue(ctx.exception.fatal)
+        self.assertEqual(ctx.exception.kill_switch_message, message)
+        self.assertEqual(str(ctx.exception), f"kill_switch: {message}")
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/offline/activate"])
+        for body in self.server.bodies():
+            self.assertNotIn("sessionToken", body)
+        self.assertEqual(self.failures, [], "neither call reports through on_failure")
+        self.assertIsNone(client.get_last_failure())
+        self.assertFalse(client.is_authenticated())
+
+    def test_a_forged_kill_switch_answer_to_validate_license_or_activate_offline_is_transient(self) -> None:
+        key = self.LICENSE_KEY
+        client = self._client()
+        for label, forged in (
+            ("another key", lambda: self.server.refusal(key, http_status=403, signing_key=self.OTHER_KEY)),
+            ("another license", lambda: self.server.refusal("OTHER-KEY", http_status=403)),
+            ("the bare code", lambda: _failed_http(403, "kill_switch")),
+        ):
+            with self.subTest(case=label):
+                self.server.scripted["/auth/validate"] = [forged()]
+                self.server.scripted["/auth/offline/activate"] = [forged()]
+                result = client.validate_license(key)
+                self.assertEqual((result["valid"], result["code"]), (False, "unexpected_response"))
+                self.assertNotIn("kill_switch_message", result)
+                self.assertNotIn(self.MESSAGE, result["error"])
+                with self.assertRaises(authforge.AuthForgeError) as ctx:
+                    client.activate_offline(key)
+                self.assertEqual(ctx.exception.code, "unexpected_response")
+                self.assertTrue(ctx.exception.transient)
+                self.assertIsNone(ctx.exception.kill_switch_message)
+        self.assertEqual(self.failures, [])
+
+    def test_a_signed_code_is_passed_on_and_only_the_kill_switch_has_a_message(self) -> None:
+        key = self.LICENSE_KEY
+        for code, fatal in (("revoked", True), ("some_future_code", False)):
+            with self.subTest(code=code):
+                self.failures.clear()
+                client = self._client()
+
+                def refusal():
+                    return self.server.refusal(key, http_status=403, signed_error=code, message="not the kill switch")
+
+                self.server.scripted["/auth/validate"] = [refusal(), refusal()]
+                self.server.scripted["/auth/offline/activate"] = [refusal()]
+                # The message belongs to the kill switch alone.
+                self.assertEqual(client.validate_license(key), {"valid": False, "code": code, "error": code})
+                self.assertIs(authforge.is_transient_error(code), not fatal)
+                self.assertFalse(client.login(key))
+                with self.assertRaises(authforge.AuthForgeError) as ctx:
+                    client.activate_offline(key)
+                for exc in (self.failures[0][1], ctx.exception):
+                    self.assertIs(type(exc), authforge.AuthForgeError)
+                    self.assertEqual((exc.code, str(exc)), (code, code))
+                    self.assertIs(exc.fatal, fatal)
+                    self.assertIsNone(exc.kill_switch_message)
+                self.assertEqual(self._codes(), [("login_failed", code)])
+
+    # Sign out everywhere ------------------------------------------------------
+
+    def test_signed_out_at_a_check_in_ends_the_session_without_a_renewal_and_the_next_login_works(self) -> None:
+        key = self.LICENSE_KEY
+        # In the default mode the check-in is the refresh near the end of the session.
+        for online, seconds in ((True, 60), (False, 3000)):
+            with self.subTest(online_heartbeat=online):
+                self.failures.clear()
+                self.server.requests.clear()
+                client = self._client(online_heartbeat=online)
+                self.assertTrue(client.login(key))
+                self._advance(seconds)
+                self.server.scripted["/auth/heartbeat"] = [
+                    self.server.refusal(key, http_status=401, signed_error="signed_out", message=None)
+                ]
+                self.assertFalse(client._heartbeat_tick())
+                self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
+                self.assertEqual(self._codes(), [("heartbeat_failed", "signed_out")])
+                exc = self.failures[0][1]
+                self.assertTrue(exc.fatal)
+                self.assertEqual(str(exc), "signed_out")
+                self.assertIsNone(exc.kill_switch_message)
+                self.assertEqual(client.get_last_failure()["code"], "signed_out")
+                self.assertFalse(client.is_authenticated())
+                self.assertIsNone(client._session_token)
+                # Nothing follows: no renewal, no further check-in.
+                self._advance(60)
+                self.assertFalse(client._heartbeat_tick())
+                self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
+                # The license is still active: a new login works.
+                self.assertTrue(client.login(key))
+                self.assertEqual(self.server.paths()[-1], "/auth/validate")
+                self.assertNotIn("sessionToken", self.server.bodies()[-1])
+                self.assertNotIn("/auth/renew", self.server.paths())
+                self.assertTrue(client.is_authenticated())
+                self.assertIsNone(client.get_last_failure())
+                self.assertEqual(len(self.failures), 1)
+                client.logout()
+        self.sleep.assert_not_called()
+
+    def test_a_message_on_a_sign_out_is_not_a_kill_switch_message(self) -> None:
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [
+            self.server.refusal(self.LICENSE_KEY, http_status=401, signed_error="signed_out", message="Signed out.")
+        ]
+        self.assertFalse(client._heartbeat_tick())
+        exc = self.failures[0][1]
+        self.assertEqual((exc.code, str(exc)), ("signed_out", "signed_out"))
+        self.assertIsNone(exc.kill_switch_message)
+
+
 class SelfBanTests(_FakeServerTestCase):
     def test_blacklist_ip_is_off_unless_asked_for(self) -> None:
         client = self._make_client()
@@ -3123,6 +3843,7 @@ class SessionRenewalTests(_FakeServerTestCase):
     def test_an_expired_session_is_renewed_with_new_variables(self) -> None:
         client = self._client()
         self.assertTrue(client.login(self.LICENSE_KEY))
+        session_token = client._session_token
         self._advance(3600)
         self.assertFalse(client.is_authenticated())
         self.server.app_variables = {"tier": "team"}
@@ -3140,12 +3861,25 @@ class SessionRenewalTests(_FakeServerTestCase):
                 "hwid": client.get_hwid(),
             },
         )
-        self.assertNotIn("sessionToken", renew_body)
+        # The session being renewed, although its lifetime is over.
+        self.assertTrue(session_token)
+        self.assertEqual(renew_body["sessionToken"], session_token)
         self.assertNotIn("ttlSeconds", renew_body)
         self.assertNotEqual(renew_body["nonce"], validate_body["nonce"])
         self.assertEqual(client.get_app_variables(), {"tier": "team"})
         self.assertIsNone(client.get_license_variables())
         self.assertEqual(self.failures, [])
+
+    def test_a_client_that_holds_no_token_renews_without_the_field(self) -> None:
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self._advance(3600)
+        client._session_token = None
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/renew"])
+        # Not empty, not null: not there at all.
+        self.assertNotIn(b"sessionToken", self.server.requests[1].data)
+        self.assertTrue(client.is_authenticated())
 
     def test_the_renewal_asks_for_the_configured_ttl(self) -> None:
         client = self._client(ttl_seconds=7200)
@@ -3990,6 +4724,8 @@ class AppSecretOptionalTests(_FakeServerTestCase):
     WITH_SECRET = ["appId", "appSecret", "licenseKey", "hwid", "nonce"]
     SELF_BAN_FLAGS = ["revokeLicense", "blacklistHwid", "blacklistIp"]
     HEARTBEAT = ["appId", "sessionToken", "nonce", "hwid"]
+    # A renewal also shows the session it renews (3.2.0), after the nonce.
+    RENEWED = ["sessionToken"]
     PATHS = [
         "/auth/validate",
         "/auth/validate",
@@ -4064,8 +4800,10 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                 login, validate, heartbeat, renew, self_ban, activate = bodies
                 for body in bodies:
                     self.assertNotIn("appSecret", body)
-                for body in (login, validate, renew, activate):
+                for body in (login, validate, activate):
                     self.assertEqual(list(body), self.KEY_ONLY)
+                self.assertEqual(list(renew), self.KEY_ONLY + self.RENEWED)
+                self.assertEqual(renew["sessionToken"], heartbeat["sessionToken"])
                 self.assertEqual(list(self_ban), self.KEY_ONLY + self.SELF_BAN_FLAGS)
                 self.assertEqual(list(heartbeat), self.HEARTBEAT)
                 for body in (login, validate, renew, self_ban, activate):
@@ -4082,8 +4820,10 @@ class AppSecretOptionalTests(_FakeServerTestCase):
         for body in (login, validate, renew, self_ban, activate):
             self.assertEqual(body["appSecret"], "app-secret")
         # The keys, in the order they have always had.
-        for body in (login, validate, renew, activate):
+        for body in (login, validate, activate):
             self.assertEqual(list(body), self.WITH_SECRET)
+        self.assertEqual(list(renew), self.WITH_SECRET + self.RENEWED)
+        self.assertEqual(renew["sessionToken"], heartbeat["sessionToken"])
         self.assertEqual(list(self_ban), self.WITH_SECRET + self.SELF_BAN_FLAGS)
         # A check-in never carried the secret.
         self.assertEqual(list(heartbeat), self.HEARTBEAT)
@@ -4099,7 +4839,8 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                     ttl_seconds=7200, **overrides
                 )
                 for body in (login, validate, renew):
-                    self.assertEqual(list(body), keys + ["ttlSeconds"])
+                    own = self.RENEWED if body is renew else []
+                    self.assertEqual(list(body), keys + own + ["ttlSeconds"])
                     self.assertEqual(body["ttlSeconds"], 7200)
                 self.assertEqual(list(activate), keys)
 
@@ -4113,7 +4854,8 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                     self.assertEqual(body["appVersion"], "2.4.1-beta.2+build.7")
                 extra = ["ttlSeconds"] if ttl else []
                 for body in (login, validate, renew):
-                    self.assertEqual(list(body), self.WITH_SECRET + extra + ["appVersion"])
+                    own = self.RENEWED if body is renew else []
+                    self.assertEqual(list(body), self.WITH_SECRET + own + extra + ["appVersion"])
                 self.assertEqual(list(activate), self.WITH_SECRET + ["appVersion"])
                 # A check-in and a self-ban do not carry it.
                 self.assertEqual(list(heartbeat), self.HEARTBEAT)
@@ -4235,7 +4977,7 @@ class AppSecretOptionalTests(_FakeServerTestCase):
         self._refuse("/auth/renew")
         self.assertFalse(client._heartbeat_tick())
         self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/renew"])
-        self.assertEqual(list(self.server.bodies()[1]), self.KEY_ONLY)
+        self.assertEqual(list(self.server.bodies()[1]), self.KEY_ONLY + self.RENEWED)
         self.assertEqual(self._codes(), [("heartbeat_failed", "app_secret_required")])
         exc = self.failures[0][1]
         self.assertIs(type(exc), authforge.AuthForgeError)
@@ -4312,25 +5054,22 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                 )
 
 
-class _ScenarioServer:
-    """The fake server of session_scenario_vectors.json: a real HTTP server
-    on 127.0.0.1 (a thread per connection, ``Connection: close``) that answers
-    each request with the next response the current step lists."""
+def _direct_to_local_servers(test: unittest.TestCase) -> None:
+    """Talk to a local server directly, whatever proxy the machine has."""
+    no_proxy = patch.object(
+        urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    )
+    no_proxy.start()
+    test.addCleanup(no_proxy.stop)
 
-    def __init__(self, vectors: dict) -> None:
-        self.app = vectors["app"]
-        self.key_id = vectors["keyId"]
-        self._key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(vectors["signingSeed"]))
-        self.clock = float(vectors["clockStart"]["wall"])
-        self._lock = threading.Lock()
-        self._queue: list = []
-        # (path, body, sessionToken of the last success sent before it) of
-        # the current step's requests.
-        self.requests: list = []
-        self.unanswered = 0
-        self._successes = 0
-        self._last_token = None
 
+class _LocalHttpServer:
+    """A real HTTP server on 127.0.0.1 (a thread per connection,
+    ``Connection: close``). Each POST goes to ``_answer(path, body)``, which
+    returns ``(status, object)``, or ``None`` to close the connection without
+    a response."""
+
+    def __init__(self) -> None:
         server = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -4364,6 +5103,50 @@ class _ScenarioServer:
         self._httpd.server_close()
         self._thread.join(5)
 
+    def _answer(self, path: str, body: dict):
+        raise NotImplementedError
+
+
+class _RecordingServer(_LocalHttpServer):
+    """Answers every request with ``answer(path, body)`` and keeps the
+    ``(path, body)`` of each."""
+
+    def __init__(self, answer) -> None:
+        self._respond = answer
+        self.requests: list = []
+        super().__init__()
+
+    def _answer(self, path: str, body: dict):
+        self.requests.append((path, body))
+        return self._respond(path, body)
+
+
+class _ScenarioServer(_LocalHttpServer):
+    """The fake server of session_scenario_vectors.json: it answers each
+    request with the next response the current step lists."""
+
+    def __init__(self, vectors: dict) -> None:
+        self.app = vectors["app"]
+        self.key_id = vectors["keyId"]
+        self._key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(vectors["signingSeed"]))
+        self.clock = float(vectors["clockStart"]["wall"])
+        self._lock = threading.Lock()
+        self._queue: list = []
+        # (path, body, sessionToken of the last success sent before it) of
+        # the current step's requests.
+        self.requests: list = []
+        self.unanswered = 0
+        self._successes = 0
+        self._refusals = 0
+        self._last_token = None
+        super().__init__()
+
+    def _sign(self, payload: dict) -> dict:
+        """The ``payload`` and ``signature`` members of an answer."""
+        payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        signature = base64.b64encode(self._key.sign(payload_b64.encode("utf-8"))).decode("ascii")
+        return {"payload": payload_b64, "signature": signature}
+
     def start_step(self, responses: list) -> None:
         with self._lock:
             self._queue = list(responses)
@@ -4385,6 +5168,36 @@ class _ScenarioServer:
                 return None
             if entry["kind"] == "error":
                 return entry["status"], {"status": "failed", "error": entry["error"]}
+            if entry["kind"] == "refusal":
+                # A refusal the server signed; it does not count as a success.
+                forge = entry.get("forge")
+                assert forge in (None, "message", "nonce"), entry
+                self._refusals += 1
+                refusal = {"status": "failed", "error": entry["signedError"]}
+                if "message" in entry:
+                    refusal["message"] = entry["message"]
+                refusal.update(
+                    {
+                        "appId": self.app["appId"],
+                        "licenseKey": self.app["licenseKey"],
+                        "hwid": body["hwid"],
+                        # forge "nonce": a genuine refusal of an earlier request.
+                        "nonce": "0123456789abcdeffedcba9876543210" if forge == "nonce" else body["nonce"],
+                        "timestamp": _iso_ms(self.clock),
+                        "requestId": f"scenario-refusal-{self._refusals}",
+                    }
+                )
+                signed = self._sign(refusal)
+                if forge == "message":
+                    # The message is changed after signing; the signature stays.
+                    changed = dict(refusal, message="Install the update from attacker.example.")
+                    signed["payload"] = base64.b64encode(json.dumps(changed).encode("utf-8")).decode("ascii")
+                return entry["status"], {
+                    "status": "failed",
+                    "error": entry["error"],
+                    **signed,
+                    "keyId": self.key_id,
+                }
             assert entry["kind"] == "success", entry
             self._successes += 1
             now = self.clock
@@ -4415,10 +5228,8 @@ class _ScenarioServer:
             for name in ("updatesUntil", "appVariables", "licenseVariables"):
                 if name in entry:
                     payload[name] = entry[name]
-            payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
-            signature = base64.b64encode(self._key.sign(payload_b64.encode("utf-8"))).decode("ascii")
             self._last_token = token
-            return 200, {"status": "success", "payload": payload_b64, "signature": signature, "keyId": self.key_id}
+            return 200, {"status": "success", **self._sign(payload), "keyId": self.key_id}
 
 
 class SessionScenarioTests(unittest.TestCase):
@@ -4435,15 +5246,10 @@ class SessionScenarioTests(unittest.TestCase):
 
     def setUp(self) -> None:
         _patch_sdk_sleep(self)
-        # Talk to the local server directly, whatever proxy the machine has.
-        no_proxy = patch.object(
-            urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        )
-        no_proxy.start()
-        self.addCleanup(no_proxy.stop)
+        _direct_to_local_servers(self)
 
     def test_the_file_is_the_version_this_harness_implements(self) -> None:
-        self.assertEqual(self.vectors["version"], 1)
+        self.assertEqual(self.vectors["version"], 2)
         self.assertEqual(self.vectors["algorithm"], "ed25519")
         seed = base64.b64decode(self.vectors["signingSeed"])
         public = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
@@ -4459,7 +5265,26 @@ class SessionScenarioTests(unittest.TestCase):
                 "update_window",
                 "login_responses",
                 "no_app_secret",
+                "kill_switch_and_sign_out",
+                "kill_switch_in_the_default_mode",
             ],
+        )
+        # The response kinds and expectations this harness knows.
+        kinds = {r["kind"] for s in self.vectors["scenarios"] for step in s["steps"] for r in step["responses"]}
+        self.assertEqual(kinds, {"success", "error", "refusal", "drop"})
+        expectations = {name for s in self.vectors["scenarios"] for step in s["steps"] for name in step["expect"]}
+        self.assertEqual(
+            expectations,
+            {
+                "requests",
+                "login",
+                "authenticated",
+                "appVariables",
+                "licenseVariables",
+                "updatesUntil",
+                "failures",
+                "killSwitchMessage",
+            },
         )
 
     def test_scenarios(self) -> None:
@@ -4528,6 +5353,37 @@ class SessionScenarioTests(unittest.TestCase):
                 }
                 self.assertEqual(len(self._check_step(login_step, client, server, [], False, state)), wanted)
 
+    def test_the_harness_checks_the_kill_switch_message(self) -> None:
+        # The message is checked on the failure the step reported and on the
+        # one get_last_failure() holds; a step that reported none is a problem.
+        text = "This version has been withdrawn."
+        server = MagicMock()
+        server.unanswered = 0
+        server.leftover.return_value = 0
+        server.requests = []
+        client = MagicMock()
+        client.is_authenticated.return_value = False
+        state = {"hwid": None, "nonces": set()}
+        with_text = authforge.AuthForgeError("kill_switch", f"kill_switch: {text}", kill_switch_message=text)
+        without = authforge.AuthForgeError("kill_switch")
+
+        def problems_for(wanted, reported, held) -> int:
+            step = {"expect": {"requests": [], "authenticated": False, "killSwitchMessage": wanted}}
+            client.get_last_failure.return_value = (
+                None if held is None else {"reason": "heartbeat_failed", "code": "kill_switch", "error": held}
+            )
+            return len(self._check_step(step, client, server, [], None, state, reported))
+
+        self.assertEqual(problems_for(text, with_text, with_text), 0)
+        self.assertEqual(problems_for(None, without, without), 0)
+        self.assertEqual(problems_for(text, without, with_text), 1)
+        self.assertEqual(problems_for(text, with_text, without), 1)
+        self.assertEqual(problems_for(None, with_text, without), 1)
+        self.assertEqual(problems_for(None, without, with_text), 1)
+        self.assertEqual(problems_for(text + " ", with_text, with_text), 2)
+        self.assertEqual(problems_for(None, None, None), 2)
+        self.assertEqual(problems_for(None, ValueError("kill_switch"), ValueError("kill_switch")), 2)
+
     def _run(self, scenario: dict) -> None:
         app = self.vectors["app"]
         server = _ScenarioServer(self.vectors)
@@ -4537,6 +5393,12 @@ class SessionScenarioTests(unittest.TestCase):
             "monotonic": float(self.vectors["clockStart"]["monotonic"]),
         }
         failures: list = []
+        reported: list = []  # the exceptions the failure callback received
+
+        def on_failure(_reason, exc) -> None:
+            failures.append(getattr(exc, "code", None))
+            reported.append(exc)
+
         config = scenario["config"]
         client = AuthForgeClient(
             app["appId"],
@@ -4545,7 +5407,7 @@ class SessionScenarioTests(unittest.TestCase):
             self.vectors["publicKey"],
             heartbeat_interval=config["heartbeatInterval"],
             api_base_url=server.base_url,
-            on_failure=lambda _reason, exc: failures.append(getattr(exc, "code", None)),
+            on_failure=on_failure,
             online_heartbeat=config["onlineHeartbeat"],
             auto_renew=config["autoRenew"],
         )
@@ -4562,6 +5424,7 @@ class SessionScenarioTests(unittest.TestCase):
             server.clock += advance["server"]
             server.start_step(step["responses"])
             failures.clear()
+            reported.clear()
 
             logged_in = None
             if step["action"] == "login":
@@ -4571,11 +5434,12 @@ class SessionScenarioTests(unittest.TestCase):
             else:
                 self.assertEqual(step["action"], "none")
 
-            problems = self._check_step(step, client, server, failures, logged_in, state)
+            last_error = reported[-1] if reported else None
+            problems = self._check_step(step, client, server, failures, logged_in, state, last_error)
             if problems:
                 self.fail(f"step {number} ({step['name']}): " + "; ".join(problems))
 
-    def _check_step(self, step, client, server, failures, logged_in, state) -> list:
+    def _check_step(self, step, client, server, failures, logged_in, state, last_error=None) -> list:
         app = self.vectors["app"]
         expect = step["expect"]
         problems = []
@@ -4652,6 +5516,22 @@ class SessionScenarioTests(unittest.TestCase):
                 problems.append(f"session data updatesUntil {in_data!r}, wanted {wanted_until!r}")
         if "failures" in expect and failures != expect["failures"]:
             problems.append(f"failures {failures!r}, wanted {expect['failures']!r}")
+        if "killSwitchMessage" in expect:
+            # Of the failure the step reported (the last one the callback
+            # received; a failed login reports through it too), and of the
+            # one get_last_failure() holds. null means it carries none.
+            wanted_text = expect["killSwitchMessage"]
+            last = client.get_last_failure()
+            for where, error in (
+                ("the reported failure", last_error),
+                ("get_last_failure()", last["error"] if last else None),
+            ):
+                if not isinstance(error, authforge.AuthForgeError):
+                    problems.append(f"{where} is {error!r}, not a failure with a kill switch message")
+                elif error.kill_switch_message != wanted_text:
+                    problems.append(
+                        f"{where}: kill_switch_message {error.kill_switch_message!r}, wanted {wanted_text!r}"
+                    )
         return problems
 
 
