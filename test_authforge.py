@@ -8,6 +8,7 @@ import http.client
 import http.server
 import io
 import json
+import os
 import re
 import socket
 import subprocess
@@ -2300,6 +2301,7 @@ class AppMessageVectorTests(unittest.TestCase):
         cls.now = authforge._parse_iso8601_ms(cls.vectors["serverNow"]) / 1000.0
 
     def _client(self, clock: dict, **overrides) -> AuthForgeClient:
+        overrides.setdefault("message_state_path", "")
         client = AuthForgeClient(
             app_id="test-app",
             app_secret=None,
@@ -2412,7 +2414,9 @@ class RemoteMessageTests(_FakeServerTestCase):
         self.received: list = []
 
     def _client(self, **overrides) -> AuthForgeClient:
-        kwargs = dict(on_message=lambda m: self.received.append(m["id"]), online_heartbeat=True)
+        kwargs = dict(
+            on_message=lambda m: self.received.append(m["id"]), online_heartbeat=True, message_state_path=""
+        )
         kwargs.update(overrides)
         client = self._make_client(**kwargs)
         client._wall_clock = lambda: self.wall
@@ -2444,7 +2448,36 @@ class RemoteMessageTests(_FakeServerTestCase):
         self.assertEqual(json.loads(self.state.read_text("utf-8")), {"shownMessages": ["msg_1"]})
         self.assertEqual([p.name for p in self.state.parent.iterdir()], ["messages.json"])
 
-    def test_without_a_state_path_nothing_is_written_and_each_start_delivers(self) -> None:
+    def test_the_default_state_file(self) -> None:
+        home = str(self.state.parent)
+        name = os.path.join("messages", "b58b0cb4ecdea3c65311b4ca8833fe47.json")
+        state = os.path.join(home, "state")
+        for platform, env, expected in (
+            ("win32", {"LOCALAPPDATA": home, "HOME": state}, (home, "AuthForge", name)),
+            ("darwin", {"HOME": home}, (home, "Library", "Application Support", "AuthForge", name)),
+            ("linux", {"HOME": home}, (home, ".local", "state", "authforge", name)),
+            ("linux", {"HOME": home, "XDG_STATE_HOME": state}, (state, "authforge", name)),
+            ("win32", {}, None),
+            ("darwin", {}, None),
+            ("linux", {"HOME": ""}, None),
+            ("linux", {"HOME": "relative"}, None),
+        ):
+            with self.subTest(platform=platform, env=env):
+                self.assertEqual(
+                    authforge._default_message_state_path("test-app", platform, env),
+                    expected and os.path.join(*expected),
+                )
+
+        self._send(self.ONCE)
+        with patch.dict(os.environ, {"LOCALAPPDATA": home, "HOME": home, "XDG_STATE_HOME": home}):
+            for _ in range(2):
+                client = self._client(message_state_path=None)
+                self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(self.received, ["msg_1"])
+        self.assertTrue(client.message_state_path.startswith(home))
+        self.assertEqual(json.loads(Path(client.message_state_path).read_text("utf-8")), {"shownMessages": ["msg_1"]})
+
+    def test_with_the_file_turned_off_nothing_is_written_and_each_start_delivers(self) -> None:
         self._send(self.ONCE)
         with patch("authforge._write_file_atomic", side_effect=AssertionError("wrote a file")):
             for _ in range(2):
@@ -2597,7 +2630,7 @@ class RemoteMessageTests(_FakeServerTestCase):
         self.assertEqual((self.received, client.get_app_messages()), ([], []))
 
     def test_the_options_are_checked_at_construction(self) -> None:
-        for options in ({"on_message": "print"}, {"message_state_path": 5}, {"message_state_path": ""}, {"message_state_path": b"x"}):
+        for options in ({"on_message": "print"}, {"message_state_path": 5}, {"message_state_path": b"x"}):
             with self.subTest(options), self.assertRaises(ValueError):
                 self._client(**options)
 

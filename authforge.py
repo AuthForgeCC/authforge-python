@@ -24,6 +24,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Literal,
     Optional,
     Sequence,
@@ -456,6 +457,25 @@ def _signed_app_version(payload: Optional[Dict[str, Any]], field: str) -> Option
 # many it keeps. The lock covers several clients in one process.
 _MESSAGE_STATE_LIMIT = 500
 _message_state_lock = threading.Lock()
+
+
+def _default_message_state_path(
+    app_id: str, platform: str = sys.platform, env: Mapping[str, str] = os.environ
+) -> Optional[str]:
+    """The message state file of an app that names none: one per app in the
+    user's own data folder, the same for every AuthForge SDK. ``None`` when
+    there is no such folder (a service without ``HOME``)."""
+    home = env.get("HOME") or ""
+    if platform == "win32":
+        folder, base = "AuthForge", env.get("LOCALAPPDATA") or ""
+    elif platform == "darwin":
+        folder, base = "AuthForge", home and os.path.join(home, "Library", "Application Support")
+    else:
+        folder, base = "authforge", env.get("XDG_STATE_HOME") or (home and os.path.join(home, ".local", "state"))
+    if not os.path.isabs(base):
+        return None
+    name = hashlib.sha256(app_id.encode("utf-8")).hexdigest()[:32]
+    return os.path.join(base, folder, "messages", name + ".json")
 
 
 def _read_message_state(path: str) -> List[str]:
@@ -1120,8 +1140,10 @@ class AuthForgeClient:
             if not isinstance(message_state_path, (str, os.PathLike)):
                 raise ValueError("message_state_path must be a path or None")
             message_state_path = os.fspath(message_state_path)
-            if not isinstance(message_state_path, str) or not message_state_path:
-                raise ValueError("message_state_path must be a non-empty path or None")
+            if not isinstance(message_state_path, str):
+                raise ValueError("message_state_path must be a path or None")
+        else:
+            message_state_path = _default_message_state_path(app_id)
 
         self.app_id = app_id
         self.app_secret = app_secret
@@ -1156,8 +1178,8 @@ class AuthForgeClient:
         self.app_version: Optional[str] = (app_version or "").strip() or None
         # Called with each new message of the app's owner; see _deliver_messages.
         self.on_message = on_message
-        # Where delivered show-once messages are remembered, or None.
-        self.message_state_path: Optional[str] = message_state_path
+        # Where delivered show-once messages are remembered, or None for no file.
+        self.message_state_path: Optional[str] = message_state_path or None
         self._delivered_message_ids: Set[str] = set()
         self._message_state_warned = False
         # Keep the session going past its TTL: refresh it with one check-in

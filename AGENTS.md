@@ -93,7 +93,7 @@ This activates once and then runs through the grace period, refreshing or renewi
 | `exit_on_failure` | `bool` (keyword-only) | no | `False` | `True` restores 2.0.1: a failure with no `on_failure` (or whose `on_failure` raises) ends the process with `os._exit(1)` |
 | `app_version` | `str \| None` (keyword-only) | no | `None` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
 | `on_message` | `Callable[[AppMessage], None] \| None` (keyword-only) | no | `None` | Receives each new message you wrote to your users in the dashboard. Also called from the background thread |
-| `message_state_path` | `str \| None` (keyword-only) | no | `None` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start |
+| `message_state_path` | `str \| None` (keyword-only) | no | `None` | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `message_state_path=""` writes no file, and such a message then comes once per start |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 
@@ -183,12 +183,12 @@ The app's owner writes messages and sets a minimum version in the dashboard (the
 def show(message):  # also called from the SDK's background thread
     ui.call_soon(lambda: ui.show_notice(message["title"], message["body"]))  # plain text
 
-client = AuthForgeClient(..., app_version=APP_VERSION, on_message=show, message_state_path=state_file)
+client = AuthForgeClient(..., app_version=APP_VERSION, on_message=show)
 if client.login(license_key) and client.is_update_required():
     ui.show_notice("Update needed", f"Version {client.get_min_app_version()} or newer is supported.")
 ```
 
-`on_message` gets each message once per client, before the login call returns or from a background check. `message_state_path` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `get_app_messages()` lists all current ones. `is_update_required()` is `None` when the SDK cannot tell (no session, or `app_version` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+`on_message` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `message_state_path` names another one, and `message_state_path=""` writes none. `get_app_messages()` lists all current ones. `is_update_required()` is `None` when the SDK cannot tell (no session, or `app_version` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Graceful shutdown
 
