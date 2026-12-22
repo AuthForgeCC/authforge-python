@@ -27,6 +27,7 @@ from typing import (
     Literal,
     Optional,
     Sequence,
+    Set,
     Tuple,
     TypedDict,
     Union,
@@ -48,6 +49,27 @@ NETWORK_RETRY_DELAY = 2
 _DEFAULT_SESSION_TTL = 86400
 _MIN_SESSION_TTL = 3600
 _MAX_SESSION_TTL = 604800
+
+
+class AppMessage(TypedDict):
+    """A message the app's owner wrote in the AuthForge dashboard, as the
+    server signed it.
+
+    ``title`` and ``body`` are plain text, whatever they look like: show them
+    as text and never render them as HTML or Markdown. ``severity`` is
+    ``"info"``, ``"warning"`` or ``"critical"``. ``link`` is an ``https://``
+    address or ``None``. ``show_once`` says that the owner wants it shown once
+    on each machine (see ``message_state_path``). ``ends_at`` is when it stops
+    being current (ISO 8601), or ``None``.
+    """
+
+    id: str
+    title: str
+    body: str
+    severity: str
+    link: Optional[str]
+    show_once: bool
+    ends_at: Optional[str]
 
 
 class ValidateLicenseSuccess(TypedDict):
@@ -380,6 +402,88 @@ def _updates_until_from(payload: Optional[Dict[str, Any]]) -> Optional[str]:
         return None
     value = payload.get("updatesUntil")
     return value if isinstance(value, str) and value != "" else None
+
+
+def _app_messages_from(payload: Optional[Dict[str, Any]]) -> List[AppMessage]:
+    """The ``appMessages`` of a signed payload, in the order the server sent
+    them. An answer without the field has none. An entry without an id or a
+    title is left out, and so is a link that is not ``https://``."""
+    entries = payload.get("appMessages") if isinstance(payload, dict) else None
+    messages: List[AppMessage] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        message_id, title = entry.get("id"), entry.get("title")
+        if not (isinstance(message_id, str) and message_id and isinstance(title, str) and title):
+            continue
+        body, severity = entry.get("body"), entry.get("severity")
+        link, ends_at = entry.get("link"), entry.get("endsAt")
+        messages.append(
+            {
+                "id": message_id,
+                "title": title,
+                "body": body if isinstance(body, str) else "",
+                "severity": severity if isinstance(severity, str) and severity else "info",
+                "link": link if isinstance(link, str) and link.startswith("https://") else None,
+                "show_once": entry.get("showOnce") is True,
+                "ends_at": ends_at if isinstance(ends_at, str) and ends_at else None,
+            }
+        )
+    return messages
+
+
+_APP_VERSION_NUMBERS_RE = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,9}){0,3}")
+
+
+def _version_numbers(value: Any) -> Optional[Tuple[int, ...]]:
+    """An app version as four numbers, or ``None`` when it is not one to four
+    whole numbers of at most nine digits joined by dots. A missing part counts
+    as 0, so ``2.4`` equals ``2.4.0``."""
+    if not isinstance(value, str) or not _APP_VERSION_NUMBERS_RE.fullmatch(value):
+        return None
+    numbers = [int(part) for part in value.split(".")]
+    return tuple(numbers + [0] * (4 - len(numbers)))
+
+
+def _signed_app_version(payload: Optional[Dict[str, Any]], field: str) -> Optional[str]:
+    """``minAppVersion`` or ``latestAppVersion`` of a signed payload, or
+    ``None`` when it has none (or one that is not a version)."""
+    value = payload.get(field) if isinstance(payload, dict) else None
+    return value if _version_numbers(value) is not None else None
+
+
+# The file that remembers which show-once messages were delivered, and how
+# many it keeps. The lock covers several clients in one process.
+_MESSAGE_STATE_LIMIT = 500
+_message_state_lock = threading.Lock()
+
+
+def _read_message_state(path: str) -> List[str]:
+    """The ids in the state file; none when there is no file yet. Raises
+    ``OSError`` when it cannot be read and ``ValueError`` when it is not a
+    file the SDK wrote, so that another file is never overwritten."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except FileNotFoundError:
+        return []
+    if not data.strip():
+        return []
+    state = json.loads(data.decode("utf-8"))
+    shown = state.get("shownMessages") if isinstance(state, dict) else None
+    if not isinstance(shown, list):
+        raise ValueError("not an AuthForge message state file")
+    return [entry for entry in shown if isinstance(entry, str)]
+
+
+def _record_shown_message(path: str, message_id: str) -> None:
+    """Add an id to the state file, which is read again first: another client
+    or another copy of the app may have written to it."""
+    with _message_state_lock:
+        shown = [entry for entry in _read_message_state(path) if entry != message_id]
+        shown = (shown + [message_id])[-_MESSAGE_STATE_LIMIT:]
+        text = json.dumps({"shownMessages": shown}, separators=(",", ":")) + "\n"
+        _write_file_atomic(path, text.encode("utf-8"))
 
 
 def _parse_iso8601_ms(value: str) -> Optional[float]:
@@ -966,6 +1070,8 @@ class AuthForgeClient:
         auto_renew: bool = True,
         exit_on_failure: bool = False,
         app_version: Optional[str] = None,
+        on_message: Optional[Callable[[AppMessage], None]] = None,
+        message_state_path: Optional[Union[str, "os.PathLike[str]"]] = None,
     ) -> None:
         if not app_id or not isinstance(app_id, str):
             raise ValueError("app_id must be a non-empty string")
@@ -1002,6 +1108,14 @@ class AuthForgeClient:
             raise ValueError("heartbeat_interval must be >= 10")
         if app_version is not None and not isinstance(app_version, str):
             raise ValueError("app_version must be a string or None")
+        if on_message is not None and not callable(on_message):
+            raise ValueError("on_message must be callable or None")
+        if message_state_path is not None:
+            if not isinstance(message_state_path, (str, os.PathLike)):
+                raise ValueError("message_state_path must be a path or None")
+            message_state_path = os.fspath(message_state_path)
+            if not isinstance(message_state_path, str) or not message_state_path:
+                raise ValueError("message_state_path must be a non-empty path or None")
 
         self.app_id = app_id
         self.app_secret = app_secret
@@ -1034,6 +1148,12 @@ class AuthForgeClient:
         # as `appVersion` with a login, validate_license, a renewal and
         # activate_offline; the server records it and decides nothing from it.
         self.app_version: Optional[str] = (app_version or "").strip() or None
+        # Called with each new message of the app's owner; see _deliver_messages.
+        self.on_message = on_message
+        # Where delivered show-once messages are remembered, or None.
+        self.message_state_path: Optional[str] = message_state_path
+        self._delivered_message_ids: Set[str] = set()
+        self._message_state_warned = False
         # Keep the session going past its TTL: refresh it with one check-in
         # near its end (default mode) and renew a lapsed one with
         # POST /auth/renew. False behaves as 2.0.1 (apart from the clocks).
@@ -1179,6 +1299,7 @@ class AuthForgeClient:
         self._apply_offline_license(result)
         with self._lock:
             self._last_failure = None
+        self._deliver_messages()
         return True
 
     def activate_offline(self, license_key: str, path: Optional[str] = None) -> bool:
@@ -1245,6 +1366,7 @@ class AuthForgeClient:
                 raise AuthForgeError("file_write_failed", f"file_write_failed: {exc}") from exc
 
         self._apply_offline_license(result, replay=response_obj.get("replay") is True)
+        self._deliver_messages()
         return True
 
     def verify_license_file(
@@ -1388,6 +1510,7 @@ class AuthForgeClient:
             return False
         with self._lock:
             self._last_failure = None
+        self._deliver_messages()
         return True
 
     def validate_license(self, license_key: str) -> ValidateLicenseResult:
@@ -1591,6 +1714,7 @@ class AuthForgeClient:
         except Exception as exc:  # the checks return their failures; this is a safety net
             error = self._as_error(exc)
         if error is None:
+            self._deliver_messages()
             return True
         return self._report_background_failure(error, generation)
 
@@ -1723,6 +1847,83 @@ class AuthForgeClient:
         expired = AuthForgeError("session_expired")
         expired.__cause__ = cause
         return expired
+
+    def _deliver_messages(self) -> None:
+        """Hand each message this client has not delivered yet to
+        ``on_message``. Runs after a login, a renewal, a check-in or an
+        offline file was accepted, with no SDK lock held, so the callback may
+        call any method.
+
+        A message is delivered once per client, by its id, so an edited one is
+        not delivered again. A show-once message is also skipped when the
+        state file has its id, and its id is written there once the callback
+        has returned: one whose callback raised comes again at the next start.
+        """
+        if self.on_message is None:
+            return
+        with self._lock:
+            pending = [
+                message
+                for message in self._current_messages_locked()
+                if message["id"] not in self._delivered_message_ids
+            ]
+            self._delivered_message_ids.update(message["id"] for message in pending)
+        for message in pending:
+            remember = message["show_once"] and self.message_state_path is not None
+            if remember:
+                try:
+                    if message["id"] in _read_message_state(self.message_state_path):
+                        continue
+                except (OSError, ValueError) as exc:
+                    self._warn_message_state(exc)
+                    remember = False
+            message_id = message["id"]
+            try:
+                self.on_message(message)
+            except Exception as exc:
+                _warn(f"AuthForge: on_message raised {_describe_exception(exc)}")
+                continue
+            if remember:
+                try:
+                    _record_shown_message(self.message_state_path, message_id)
+                except (OSError, ValueError) as exc:
+                    self._warn_message_state(exc)
+
+    def _warn_message_state(self, exc: BaseException) -> None:
+        """Say once that show-once messages cannot be remembered."""
+        if self._message_state_warned:
+            return
+        self._message_state_warned = True
+        _warn(
+            f"AuthForge: cannot use the message state file {self.message_state_path} "
+            f"({_describe_exception(exc)}); show-once messages are shown again at the next start"
+        )
+
+    def _current_messages_locked(self) -> List[AppMessage]:
+        """The messages of the latest signed payload that have not ended."""
+        messages = _app_messages_from(self._session_data)
+        if not messages:
+            return []
+        now = self._server_now_locked()
+        current: List[AppMessage] = []
+        for message in messages:
+            ends = _signed_time_seconds(message["ends_at"])
+            if ends is None or now < ends:
+                current.append(message)
+        return current
+
+    def _server_now_locked(self) -> float:
+        """The time to judge a message's end by, in Unix seconds. For an online
+        session it is the signed time of the latest answer plus the time since
+        it arrived, so a local clock that is wrong does not matter. An offline
+        file has only the local clock, as its own expiry has."""
+        if self._session_kind == "online" and self._session_data is not None:
+            signed_at = _signed_time_seconds(self._session_data.get("timestamp"))
+            timing = self._session_timing_locked()
+            if signed_at is not None and timing is not None:
+                left, lifetime = timing
+                return signed_at + (lifetime - left)
+        return self._wall_now()
 
     def _wall_now(self) -> float:
         return float(self._wall_clock())
@@ -2418,6 +2619,60 @@ class AuthForgeClient:
         """
         with self._lock:
             return _updates_until_from(self._session_data)
+
+    def get_app_messages(self) -> List[AppMessage]:
+        """The current messages of the app's owner, in the dashboard's order;
+        an empty list when there are none or the client holds no session.
+
+        They come from the latest signed payload (a login, a renewal, a
+        check-in, or the offline file, which holds the ones that were current
+        when it was made). A message is left out once its ``ends_at`` has
+        passed. All current ones are listed, also those ``on_message`` has
+        already received. The texts are plain text: never render them as HTML
+        or Markdown."""
+        with self._lock:
+            return self._current_messages_locked()
+
+    def get_min_app_version(self) -> Optional[str]:
+        """The oldest version of the app its owner still supports, for example
+        ``"2.1.0"``, or ``None`` when none is set or the client holds no
+        session. From the latest signed payload, as :meth:`get_app_messages`."""
+        with self._lock:
+            return _signed_app_version(self._session_data, "minAppVersion")
+
+    def get_latest_app_version(self) -> Optional[str]:
+        """The newest version of the app, as its owner set it, or ``None``."""
+        with self._lock:
+            return _signed_app_version(self._session_data, "latestAppVersion")
+
+    def is_update_required(self) -> Optional[bool]:
+        """Whether this copy of the app is older than the minimum version.
+
+        ``True`` when ``app_version`` is below :meth:`get_min_app_version`.
+        ``False`` when it is not, or when no minimum is set. ``None`` when the
+        SDK cannot tell: the client holds no session, or there is a minimum
+        but ``app_version`` was not given or is not one to four whole numbers
+        joined by dots (``2.4.1`` can be compared, ``2.4.1-beta`` cannot).
+
+        The SDK only reports it. The session goes on either way; what to show
+        or block is up to the app."""
+        return self._is_older_than("minAppVersion")
+
+    def is_update_available(self) -> Optional[bool]:
+        """Whether this copy of the app is older than
+        :meth:`get_latest_app_version`. ``False`` also when no latest version
+        is set, and ``None`` as for :meth:`is_update_required`."""
+        return self._is_older_than("latestAppVersion")
+
+    def _is_older_than(self, field: str) -> Optional[bool]:
+        with self._lock:
+            if self._session_data is None:
+                return None
+            signed = _version_numbers(_signed_app_version(self._session_data, field))
+        if signed is None:
+            return False
+        own = _version_numbers(self.app_version)
+        return None if own is None else own < signed
 
     def get_app_variables(self) -> Optional[Dict[str, Any]]:
         with self._lock:

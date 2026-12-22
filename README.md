@@ -20,6 +20,7 @@ Everything in this list ships in `authforge.py` today:
 - **Ed25519 signature verification** on every `/auth/validate`, `/auth/heartbeat` and `/auth/renew` response; tampered or unsigned responses are rejected.
 - **Key rotation**: `public_key` accepts a single key, a list of keys, or a comma-separated string. The SDK trusts a signature that matches **any** key in the list, so you can roll the server-side signing key without breaking deployed clients.
 - **Update windows**: `get_updates_until()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
+- **Remote messages and the minimum version**: `on_message` and `get_app_messages()` hand your app the messages you write in the dashboard, and `is_update_required()` says when a copy is older than the oldest version you support (see [Remote messages](#remote-messages-and-the-minimum-version)).
 - **Grace period by default**: after one successful activation, the app runs on the signed session without network calls.
 - **Session renewal** (`auto_renew`, on by default): one check-in refreshes the session near its end, and `POST /auth/renew` renews one that has run out, so long-running processes keep their license.
 - **Online check-ins** (opt-in): periodic `/auth/heartbeat` calls that pick up a revocation, an expiry or a device reset within one interval.
@@ -109,6 +110,8 @@ client = AuthForgeClient(
 | `auto_renew` | bool (keyword-only) | `True` | Keep the session while the app runs: refresh it with one check-in near its end and renew a lapsed one with `POST /auth/renew` (see [Session renewal](#session-renewal)). `False` restores 2.0.1: the session ends when its TTL runs out. |
 | `exit_on_failure` | bool (keyword-only) | `False` | `True` restores 2.0.1: a failure with no `on_failure`, or whose `on_failure` raises, ends the process with `os._exit(1)`. Off by default: `login()` returns `False` and a background failure ends the session, not the process. |
 | `app_version` | `str \| None` (keyword-only) | `None` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
+| `on_message` | `Callable[[AppMessage], None] \| None` (keyword-only) | `None` | Receives each new message you wrote to your users in the dashboard. See [Remote messages](#remote-messages-and-the-minimum-version). |
+| `message_state_path` | `str \| None` (keyword-only) | `None` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start. |
 
 ### Identity-based binding example (Telegram/Discord)
 
@@ -305,6 +308,34 @@ if client.login(license_key):
 - In an offline file it is the value at the time the file was made (`get_offline_license()["updates_until"]`, also `get_updates_until()`). A later renewal reaches that machine only with a new file.
 - `None` means the license has no window, not that it has ended. The usual reading is "no limit".
 
+## Remote messages and the minimum version
+
+Write a message to everyone who runs your app, and set the oldest version you still support, in the dashboard (the app's Settings, Messages) or with the Developer API. The app gets both in the signed answer, so nobody on the way can change them. The SDK only reports them: it shows nothing, blocks nothing and never opens a link. More on [Remote messages](https://docs.authforge.cc/features/remote-messages).
+
+```python
+def show(message):
+    # Called from a background thread too: hand it to your UI thread.
+    print(message["severity"], message["title"], message["body"], message["link"], sep="\n")
+
+client = AuthForgeClient(
+    app_id="YOUR_APP_ID",
+    public_key="YOUR_PUBLIC_KEY",
+    app_version="2.4.1",
+    on_message=show,
+    message_state_path=os.path.join(data_dir, "authforge-messages.json"),  # your app's per-user data folder
+)
+
+if client.login(license_key) and client.is_update_required():
+    print(f"Please update to {client.get_latest_app_version() or client.get_min_app_version()} or newer.")
+```
+
+- **Show the text as plain text.** `title` and `body` are text, whatever they look like. Never render them as HTML or Markdown.
+- `on_message` receives each message once per client: during `login()`, `login_from_file()` and `activate_offline()`, before they return, and from the background check that brings a new one. With `online_heartbeat=True` that is within one check-in interval. Editing a message does not deliver it again. If the callback raises, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
+- **Show once.** A message marked **Show once** is delivered once on each computer when you use `message_state_path`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Without `message_state_path` the SDK writes no file, and such a message is delivered once per start.
+- `get_app_messages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
+- `is_update_required()` compares `app_version` with `get_min_app_version()`, and `is_update_available()` with `get_latest_app_version()`: `True` when your app is older, `False` when it is not, or when you set no such version. The answer is `None` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
+- `validate_license()` delivers no message. An offline file holds the messages and versions from when it was made.
+
 ## Migrating from heartbeat_mode
 
 Earlier releases required `heartbeat_mode="LOCAL"` or `"SERVER"`. The argument is now optional and deprecated; it still works but emits a `DeprecationWarning`.
@@ -353,6 +384,9 @@ A desktop app running 6h/day with online check-ins at a 15-minute interval burns
 | `is_authenticated()` | `bool` | True while the online session has time left (by the rule in [Clocks](#session-renewal)) or the offline file has not expired. Never ends the session or calls `on_failure` |
 | `get_session_data()` | `dict \| None` | Decoded payload of the latest signed response. After an online check-in that is the check-in payload, which has no `appVariables`, `licenseVariables`, `hwid` or `licenseKey`: read variables with the two getters below |
 | `get_updates_until()` | `str \| None` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `None` when the license has none. Informational: see [Update windows](#update-windows) |
+| `get_app_messages()` | `list[AppMessage]` | The current messages of the app's owner, in the dashboard's order, delivered ones included. See [Remote messages](#remote-messages-and-the-minimum-version). |
+| `get_min_app_version()`, `get_latest_app_version()` | `str \| None` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `is_update_required()`, `is_update_available()` | `bool \| None` | Whether `app_version` is older than the minimum and than the newest version; `None` when the SDK cannot tell. Only reported |
 | `get_app_variables()` | `dict \| None` | App-scoped variables map, as received at login; kept across online check-ins |
 | `get_license_variables()` | `dict \| None` | License-scoped variables map, as received at login; kept across online check-ins |
 
@@ -510,7 +544,7 @@ For non-device identities (for example Telegram users), pass `hwid_override` suc
 
 ## Test Vectors
 
-The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK suite for `activate_offline()`: mocked `/auth/offline/activate` responses with the expected written file, session and error code. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK suite for HWID v2: derivation, machine id normalization, and the `ioreg` / `reg query` parsers. `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) holds the cross-SDK session scenarios: the default-mode refresh, lost responses, renewal, online check-ins, the clocks, login responses and a client without an app secret; the test suite runs them against a real HTTP server on 127.0.0.1.
+The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `self_serve_activation_vectors.json` is the cross-SDK suite for `activate_offline()`: mocked `/auth/offline/activate` responses with the expected written file, session and error code. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`) is the cross-SDK suite for HWID v2: derivation, machine id normalization, and the `ioreg` / `reg query` parsers. `session_scenario_vectors.json` (generated by `authforge-node/generate_session_scenario_vectors.mjs`) holds the cross-SDK session scenarios: the default-mode refresh, lost responses, renewal, online check-ins, the clocks, login responses and a client without an app secret; the test suite runs them against a real HTTP server on 127.0.0.1. `app_messages_vectors.json` (from the AuthForge server's tests, copied unmodified into every SDK) holds signed answers and an offline file with messages and versions, and how versions compare.
 
 ## Requirements
 

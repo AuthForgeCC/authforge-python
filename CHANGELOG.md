@@ -5,6 +5,9 @@
 ### Added
 
 - **`app_version`**: a new keyword-only option for the version of your own app, for example `2.4.1`. It is sent as `appVersion` with `login()`, `validate_license()`, a renewal and `activate_offline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Anything but a string raises `ValueError`. An app that does not use it sends exactly what it sent before.
+- **Remote messages**: `on_message` receives each message you write to your users in the dashboard, and `get_app_messages()` lists the current ones. They come with a login, a renewal, a check-in or an offline file, as plain text that your app shows as it likes. A show-once message is delivered once on each computer with `message_state_path`, which names the file the SDK remembers it in, and once per start without it.
+- **The minimum version**: `get_min_app_version()` and `get_latest_app_version()` return the versions you set in the dashboard, and `is_update_required()` and `is_update_available()` compare them with `app_version`. The SDK only reports them; the session goes on.
+- An app that uses none of this behaves as before: no callback, no file and the same requests.
 
 ### Fixes
 

@@ -92,6 +92,8 @@ This activates once and then runs through the grace period, refreshing or renewi
 | `auto_renew` | `bool` (keyword-only) | no | `True` | Refresh the session with one check-in near its end and renew a lapsed one with `POST /auth/renew` (1 credit). `False` restores 2.0.1: the session ends when its TTL runs out |
 | `exit_on_failure` | `bool` (keyword-only) | no | `False` | `True` restores 2.0.1: a failure with no `on_failure` (or whose `on_failure` raises) ends the process with `os._exit(1)` |
 | `app_version` | `str \| None` (keyword-only) | no | `None` | The version of your own app, for example `2.4.1`. Sent with `login()`, `validate_license()`, a renewal and `activate_offline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Left out, nothing is sent. |
+| `on_message` | `Callable[[AppMessage], None] \| None` (keyword-only) | no | `None` | Receives each new message you wrote to your users in the dashboard. Also called from the background thread |
+| `message_state_path` | `str \| None` (keyword-only) | no | `None` | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start |
 
 For Telegram/Discord bot flows, prefer immutable IDs (`tg:<user_id>`, `discord:<user_id>`) instead of usernames.
 
@@ -125,6 +127,9 @@ The attribute `client.heartbeat_mode` still exists for back-compat and reflects 
 | `is_authenticated()` | `bool` | True while the online session has time left (signed lifetime, measured on the monotonic and wall clocks) or the offline file has not expired; a pure query |
 | `get_session_data()` | `dict \| None` | Decoded signed payload map |
 | `get_updates_until()` | `str \| None` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `None` when the license has none. The SDK decides nothing from it |
+| `get_app_messages()` | `list[AppMessage]` | The current messages of the app's owner, in the dashboard's order, delivered ones included |
+| `get_min_app_version()`, `get_latest_app_version()` | `str \| None` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `is_update_required()`, `is_update_available()` | `bool \| None` | Whether `app_version` is older than the minimum and than the newest version; `None` when the SDK cannot tell. Only reported |
 | `get_app_variables()` | `dict \| None` | App-scoped variables |
 | `get_license_variables()` | `dict \| None` | License-scoped variables |
 
@@ -169,6 +174,21 @@ if updates_until is not None:
 ```
 
 `None` means the license has no window (do not treat it as ended). `validate_license()` returns the same value as `updates_until` on a successful result.
+
+### Remote messages and the minimum version (only when asked)
+
+The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
+
+```python
+def show(message):  # also called from the SDK's background thread
+    ui.call_soon(lambda: ui.show_notice(message["title"], message["body"]))  # plain text
+
+client = AuthForgeClient(..., app_version=APP_VERSION, on_message=show, message_state_path=state_file)
+if client.login(license_key) and client.is_update_required():
+    ui.show_notice("Update needed", f"Version {client.get_min_app_version()} or newer is supported.")
+```
+
+`on_message` gets each message once per client, before the login call returns or from a background check. `message_state_path` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `get_app_messages()` lists all current ones. `is_update_required()` is `None` when the SDK cannot tell (no session, or `app_version` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Graceful shutdown
 
@@ -257,6 +277,8 @@ If the main thread blocks instead of looping, `_thread.interrupt_main()` from th
 
 ## Do NOT
 
+- Do not render a message's `title` or `body` as HTML or Markdown: they are plain text
+- Do not end the app because of `is_update_required()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it: pass `app_secret=None`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it: use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it: it is definitive. The app requires its app secret and the client has none; pass `app_secret`, or the app owner stops requiring it in the dashboard

@@ -2280,6 +2280,305 @@ class UpdateWindowTests(_FakeServerTestCase):
         self.assertEqual(self.failures, [])
 
 
+def _messages_as_sent(messages: list) -> list:
+    """What get_app_messages() returns, in the shape of the shared vectors."""
+    names = {"show_once": "showOnce", "ends_at": "endsAt"}
+    return [
+        {names.get(k, k): v for k, v in message.items() if v is not None and v is not False}
+        for message in messages
+    ]
+
+
+class AppMessageVectorTests(unittest.TestCase):
+    """The shared app_messages_vectors.json, which the platform generates from
+    its own signing code: the same answers in all six SDKs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        path = Path(__file__).resolve().parent / "app_messages_vectors.json"
+        cls.vectors = json.loads(path.read_text(encoding="utf-8"))
+        cls.now = authforge._parse_iso8601_ms(cls.vectors["serverNow"]) / 1000.0
+
+    def _client(self, clock: dict, **overrides) -> AuthForgeClient:
+        client = AuthForgeClient(
+            app_id="test-app",
+            app_secret=None,
+            public_key=self.vectors["publicKey"],
+            api_base_url="https://auth.test",
+            hwid_override="testhwid",
+            on_failure=lambda *_: None,
+            online_heartbeat=True,
+            heartbeat_interval=600,
+            **overrides,
+        )
+        client._wall_clock = lambda: clock["wall"]
+        client._monotonic_clock = lambda: 100.0
+        self.addCleanup(client.logout)
+        return client
+
+    def _answer(self, client: AuthForgeClient, case: dict, call):
+        with patch.object(
+            client, "_generate_nonce", return_value="0123456789abcdeffedcba9876543210"
+        ), patch("authforge.urllib.request.urlopen", side_effect=lambda *_a, **_k: _urlopen_ok(case["response"])):
+            return call()
+
+    def test_the_cases(self) -> None:
+        cases = self.vectors["cases"]
+        login_case = next(c for c in cases if c["id"] == "validate_with_messages_and_versions")
+        self.assertEqual(len(cases), 10)
+        for case in cases:
+            with self.subTest(case["id"]):
+                clock = {"wall": self.now}
+                received: list = []
+                client = self._client(clock, on_message=received.append)
+                key = "TEST-KEY0-0000-0001"
+                if case["surface"] == "offline-file":
+                    accepted = client.login_from_file(case["file"])
+                elif case["surface"] == "check-in":
+                    self.assertTrue(self._answer(client, login_case, lambda: client.login(key)))
+                    self.assertEqual(len(client.get_app_messages()), 2)
+                    accepted = self._answer(client, case, client._heartbeat_tick)
+                else:
+                    accepted = self._answer(client, case, lambda: client.login(key))
+                self.assertEqual(accepted, case["shouldVerify"])
+                if not case["shouldVerify"]:
+                    self.assertEqual(client.get_app_messages(), [])
+                    self.assertEqual(received, [])
+                    self.assertIsNone(client.get_min_app_version())
+                    continue
+                if "clientNow" in case:
+                    clock["wall"] = authforge._parse_iso8601_ms(case["clientNow"]) / 1000.0
+                expected = case["expect"]
+                shown = [
+                    m for m in expected["appMessages"] if m["id"] in expected.get("currentIds", [m["id"]])
+                ]
+                self.assertEqual(_messages_as_sent(client.get_app_messages()), shown)
+                self.assertEqual(client.get_min_app_version(), expected["minAppVersion"])
+                self.assertEqual(client.get_latest_app_version(), expected["latestAppVersion"])
+
+    def test_the_versions(self) -> None:
+        versions = self.vectors["versions"]
+        numbers = authforge._version_numbers
+        for text in versions["valid"]:
+            self.assertIsNotNone(numbers(text), text)
+        for text in versions["invalid"]:
+            self.assertIsNone(numbers(text), text)
+        for left, right, expected in versions["compare"]:
+            a, b = numbers(left), numbers(right)
+            self.assertEqual((a > b) - (a < b), expected, (left, right))
+        case = next(c for c in self.vectors["cases"] if c["id"] == "validate_with_messages_and_versions")
+        # The case's latest version is 2.4.0.
+        available = [True, True, True, False, True, False, None, None]
+        for (own, expected), newer in zip(versions["updateRequiredAtMin_2_1_0"], available):
+            with self.subTest(app_version=own):
+                client = self._client({"wall": self.now}, app_version=own)
+                self.assertIsNone(client.is_update_required())
+                self.assertIsNone(client.is_update_available())
+                self.assertTrue(self._answer(client, case, lambda: client.login("TEST-KEY0-0000-0001")))
+                self.assertIs(client.is_update_required(), expected)
+                self.assertIs(client.is_update_available(), newer)
+                # Only reported: the session goes on.
+                self.assertTrue(client.is_authenticated())
+                self.assertIsNone(client.get_last_failure())
+
+
+class RemoteMessageTests(_FakeServerTestCase):
+    """on_message, message_state_path and the getters."""
+
+    NOW = 1_797_508_800.0  # 2026-12-17T12:00:00Z
+    ONCE = {"id": "msg_1", "title": "Once", "body": "b", "severity": "warning", "showOnce": True}
+    EACH = {"id": "msg_2", "title": "Each start", "body": "", "severity": "info"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.wall = self.NOW
+        self.mono = 50.0
+        self.server.clock = lambda: self.NOW + self.mono - 50.0
+        self.server.lifetime = 86400
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state = Path(folder.name) / "new folder" / "messages.json"
+        self.received: list = []
+
+    def _client(self, **overrides) -> AuthForgeClient:
+        kwargs = dict(on_message=lambda m: self.received.append(m["id"]), online_heartbeat=True)
+        kwargs.update(overrides)
+        client = self._make_client(**kwargs)
+        client._wall_clock = lambda: self.wall
+        client._monotonic_clock = lambda: self.mono
+        return client
+
+    def _send(self, *messages, **fields) -> None:
+        for overrides in (
+            self.server.validate_overrides,
+            self.server.renew_overrides,
+            self.server.heartbeat_overrides,
+        ):
+            overrides.clear()
+            if messages:
+                overrides["appMessages"] = list(messages)
+            overrides.update(fields)
+
+    def test_a_show_once_message_is_delivered_once_across_restarts(self) -> None:
+        self._send(self.ONCE, self.EACH)
+        for start in range(3):
+            client = self._client(message_state_path=self.state)
+            self.assertTrue(client.login(self.LICENSE_KEY))
+            for _ in range(2):
+                self.assertTrue(client._heartbeat_tick())
+            # The getter lists what is current, delivered or not.
+            self.assertEqual([m["id"] for m in client.get_app_messages()], ["msg_1", "msg_2"])
+            client.logout()
+        self.assertEqual(self.received, ["msg_1", "msg_2", "msg_2", "msg_2"])
+        self.assertEqual(json.loads(self.state.read_text("utf-8")), {"shownMessages": ["msg_1"]})
+        self.assertEqual([p.name for p in self.state.parent.iterdir()], ["messages.json"])
+
+    def test_without_a_state_path_nothing_is_written_and_each_start_delivers(self) -> None:
+        self._send(self.ONCE)
+        with patch("authforge._write_file_atomic", side_effect=AssertionError("wrote a file")):
+            for _ in range(2):
+                client = self._client()
+                self.assertTrue(client.login(self.LICENSE_KEY))
+                self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.received, ["msg_1", "msg_1"])
+
+    def test_no_state_file_without_a_show_once_message_or_a_callback(self) -> None:
+        self._send(self.EACH)
+        self.assertTrue(self._client(message_state_path=self.state).login(self.LICENSE_KEY))
+        self._send(self.ONCE)
+        self.assertTrue(self._client(message_state_path=self.state, on_message=None).login(self.LICENSE_KEY))
+        self.assertEqual(self.received, ["msg_2"])
+        self.assertFalse(self.state.exists())
+
+    def test_a_check_in_and_a_renewal_deliver_new_messages_and_drop_removed_ones(self) -> None:
+        client = self._client(message_state_path=self.state)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(client.get_app_messages(), [])
+        self._send(self.EACH, minAppVersion="2.0", latestAppVersion="3")
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.received, ["msg_2"])
+        self.assertEqual((client.get_min_app_version(), client.get_latest_app_version()), ("2.0", "3"))
+        # Edited: the getter has the new text, and it is not delivered again.
+        self._send({**self.EACH, "title": "Edited"})
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual([m["title"] for m in client.get_app_messages()], ["Edited"])
+        self._send()
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(client.get_app_messages(), [])
+        self.assertIsNone(client.get_min_app_version())
+        # A renewal, after the session has run out.
+        self._send(self.ONCE)
+        self.mono += 86401
+        self.wall += 86401
+        self.server.scripted["/auth/heartbeat"] = [lambda _r: _urlopen_ok({"status": "failed", "error": "session_expired"})]
+        self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.server.paths()[-1], "/auth/renew")
+        self.assertEqual(self.received, ["msg_2", "msg_1"])
+
+    def test_the_callback_runs_without_a_lock_and_may_log_out(self) -> None:
+        self._send(self.ONCE, self.EACH)
+        seen: list = []
+
+        def on_message(message) -> None:
+            seen.append((message["id"], client.is_authenticated(), len(client.get_app_messages())))
+            client.logout()
+
+        client = self._client(on_message=on_message, message_state_path=self.state)
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(seen, [("msg_1", True, 2), ("msg_2", False, 0)])
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client.is_update_required())
+
+    def test_a_callback_that_raises_is_reported_and_the_message_comes_again(self) -> None:
+        self._send(self.ONCE, self.EACH)
+
+        def broken(message) -> None:
+            self.received.append(message["id"])
+            raise RuntimeError("no window yet")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            client = self._client(on_message=broken, message_state_path=self.state, exit_on_failure=True)
+            self.assertTrue(client.login(self.LICENSE_KEY))
+            self.assertTrue(client._heartbeat_tick())
+        self.assertEqual(self.received, ["msg_1", "msg_2"])
+        self.assertEqual(stderr.getvalue().count("AuthForge: on_message raised"), 2)
+        self.assertIn("no window yet", stderr.getvalue())
+        self.assertEqual(self.failures, [])
+        self.assertTrue(self._client(message_state_path=self.state).login(self.LICENSE_KEY))
+        self.assertEqual(self.received, ["msg_1", "msg_2", "msg_1", "msg_2"])
+
+    def test_a_file_that_is_not_the_sdks_is_never_overwritten(self) -> None:
+        self._send(self.ONCE, {**self.ONCE, "id": "msg_3"})
+        self.state.parent.mkdir()
+        for content in ('{"theme":"dark"}', "[1]", "not json", '{"shownMessages":"msg_1"}'):
+            self.received.clear()
+            self.state.write_text(content, "utf-8")
+            stderr = io.StringIO()
+            with self.subTest(content), contextlib.redirect_stderr(stderr):
+                self.assertTrue(self._client(message_state_path=str(self.state)).login(self.LICENSE_KEY))
+            self.assertEqual(self.received, ["msg_1", "msg_3"])
+            self.assertEqual(self.state.read_text("utf-8"), content)
+            self.assertEqual(stderr.getvalue().count("cannot use the message state file"), 1)
+        self.state.write_text("", "utf-8")
+        self.assertTrue(self._client(message_state_path=self.state).login(self.LICENSE_KEY))
+        self.assertEqual(json.loads(self.state.read_text("utf-8")), {"shownMessages": ["msg_1", "msg_3"]})
+
+    def test_the_state_file_keeps_what_others_wrote_and_a_bounded_number(self) -> None:
+        self.state.parent.mkdir()
+        old = [f"old_{i}" for i in range(authforge._MESSAGE_STATE_LIMIT)]
+        self.state.write_text(json.dumps({"shownMessages": old}), "utf-8")
+        self._send(self.ONCE)
+        self.assertTrue(self._client(message_state_path=self.state).login(self.LICENSE_KEY))
+        self.assertEqual(json.loads(self.state.read_text("utf-8"))["shownMessages"], old[1:] + ["msg_1"])
+
+    def test_an_end_is_judged_by_the_servers_time(self) -> None:
+        ending = {**self.EACH, "endsAt": "2026-12-17T13:00:00.000Z"}
+        self._send(ending)
+        # A local clock three years ahead does not hide the message.
+        self.wall = self.NOW + 3 * 365 * 86400
+        client = self._client()
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(self.received, ["msg_2"])
+        self.mono += 3599
+        self.assertEqual(len(client.get_app_messages()), 1)
+        self.mono += 1
+        self.assertEqual(client.get_app_messages(), [])
+
+    def test_odd_entries(self) -> None:
+        self._send(
+            "text", None, {"id": "msg_x"}, {"id": "", "title": "t"}, {"title": "t"}, {"id": 5, "title": "t"},
+            {"id": "msg_a", "title": "t", "link": "javascript:alert(1)", "showOnce": "yes", "endsAt": "soon", "body": 7},
+            minAppVersion="2.x",
+            latestAppVersion=3,
+        )
+        client = self._client(app_version="1")
+        self.assertTrue(client.login(self.LICENSE_KEY))
+        self.assertEqual(
+            client.get_app_messages(),
+            [{"id": "msg_a", "title": "t", "body": "", "severity": "info", "link": None, "show_once": False, "ends_at": "soon"}],
+        )
+        self.assertIsNone(client.get_min_app_version())
+        self.assertIsNone(client.get_latest_app_version())
+        self.assertIs(client.is_update_required(), False)
+        self._send({"id": "x"}, minAppVersion="1.0.1")
+        self.assertTrue(client._heartbeat_tick())
+        self.assertIs(client.is_update_required(), True)
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(self.failures, [])
+
+    def test_validate_license_delivers_nothing(self) -> None:
+        self._send(self.ONCE)
+        client = self._client(message_state_path=self.state)
+        self.assertTrue(client.validate_license(self.LICENSE_KEY)["valid"])
+        self.assertEqual((self.received, client.get_app_messages()), ([], []))
+
+    def test_the_options_are_checked_at_construction(self) -> None:
+        for options in ({"on_message": "print"}, {"message_state_path": 5}, {"message_state_path": ""}, {"message_state_path": b"x"}):
+            with self.subTest(options), self.assertRaises(ValueError):
+                self._client(**options)
+
+
 class VariablesAcrossCheckInTests(_FakeServerTestCase):
     """Variables come with login only; an online check-in must not wipe them."""
 
