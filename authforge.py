@@ -2108,6 +2108,18 @@ class AuthForgeClient:
         self._verify_signature(raw_payload_b64, signature)
         self._check_response_binding(payload_json, expected_hwid, expected_license_key)
 
+        # A refusal the server signed (the kill switch, a sign-out) says
+        # "status": "failed" inside the payload. It is never a session,
+        # whatever the unsigned status beside the payload says: that one can
+        # be changed on the way. It is no verdict on the license either, so
+        # the code is a transient one.
+        signed_status = payload_json.get("status")
+        if isinstance(signed_status, str) and signed_status.strip().lower() == "failed":
+            raise AuthForgeError(
+                "unexpected_response",
+                "unexpected_response: the signed payload is a refusal, the answer says success",
+            )
+
         session_token = str(payload_json.get("sessionToken", "")).strip()
         if not session_token:
             raise ValueError("missing_sessionToken")

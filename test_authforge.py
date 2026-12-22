@@ -2183,6 +2183,41 @@ class _FakeAuthServer:
             {"status": "success", "payload": payload_b64, "signature": signature, "keyId": "k1"}
         )
 
+    def refusal(self, license_key: str, **outer):
+        """A scripted answer: the kill switch's signed refusal to the request,
+        as the server writes it (public-auth/signed-failure.ts). ``outer``
+        replaces unsigned fields of the answer, as someone between the app and
+        the server can; _OMIT drops one."""
+
+        def answer(request):
+            body = json.loads(request.data.decode("utf-8"))
+            payload = {
+                "status": "failed",
+                "error": "kill_switch",
+                "message": "This version has been withdrawn.",
+                "appId": body["appId"],
+                "licenseKey": license_key,
+                "hwid": body["hwid"],
+                "nonce": body["nonce"],
+                "timestamp": "2026-12-15T12:00:00.000Z",
+                "requestId": "00000000-0000-4000-8000-000000000001",
+            }
+            payload_b64 = base64.b64encode(
+                json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            ).decode("ascii")
+            signature = base64.b64encode(self._key.sign(payload_b64.encode("utf-8"))).decode("ascii")
+            unsigned = {
+                "status": "failed",
+                "error": "app_disabled",
+                "payload": payload_b64,
+                "signature": signature,
+                "keyId": "k1",
+            }
+            unsigned.update(outer)
+            return _urlopen_ok({k: v for k, v in unsigned.items() if v is not _OMIT})
+
+        return answer
+
 
 class _FakeServerTestCase(unittest.TestCase):
     LICENSE_KEY = "AF-TEST-0001"
@@ -2805,6 +2840,83 @@ class ResponseBindingTests(_FakeServerTestCase):
         self.assertFalse(client._heartbeat_tick())
         self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/heartbeat"])
         self.assertEqual([(r, e.code) for r, e in self.failures], [("heartbeat_failed", "signature_mismatch")])
+
+
+class SignedRefusalTests(_FakeServerTestCase):
+    """FIX-10 (AuthForge issue #221): a refusal the server signed is never a
+    session, whatever the unsigned status beside it says."""
+
+    CODE = "unexpected_response"
+
+    def _assert_no_session(self, client: AuthForgeClient, license_key: str) -> None:
+        result = client.validate_license(license_key)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["code"], self.CODE)
+        self.assertNotIn("session_token", result)
+        self.assertFalse(client.login(license_key))
+        self.assertEqual(len(self.failures), 1, self.failures)
+        reason, exc = self.failures[0]
+        self.assertEqual(reason, "login_failed")
+        self.assertIsInstance(exc, authforge.AuthForgeError)
+        self.assertEqual(exc.code, self.CODE)
+        self.assertTrue(exc.transient)
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client.get_session_kind())
+        self.assertIsNone(client.get_session_data())
+        self.assertIsNone(client._session_token)
+        self.assertFalse(client._heartbeat_started)
+
+    def test_login_and_validate_license_refuse_a_refusal_whose_status_was_changed(self) -> None:
+        # The third case is the one that logged in with the C++ SDK: the
+        # license key is the text sessionToken and the device ID has the form
+        # of a session token with an expiry of its own.
+        token_shaped = (
+            base64.urlsafe_b64encode(b'{"exp":4102444800}').decode("ascii").rstrip("=") + ".x"
+        )
+        for label, license_key, hwid, outer in (
+            ("status changed", self.LICENSE_KEY, "device-1", {"status": "success"}),
+            ("error removed", self.LICENSE_KEY, "device-1", {"status": "success", "error": _OMIT}),
+            ("key sessionToken", "sessionToken", token_shaped, {"status": "success"}),
+            ("key expiresIn", "expiresIn", "4102444800", {"status": "success"}),
+        ):
+            with self.subTest(case=label):
+                self.failures.clear()
+                self.server.requests.clear()
+                self.server.scripted["/auth/validate"] = [
+                    self.server.refusal(license_key, **outer),
+                    self.server.refusal(license_key, **outer),
+                ]
+                client = self._make_client(hwid_override=hwid)
+                self._assert_no_session(client, license_key)
+                self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/validate"])
+                self.assertEqual(self.server.bodies()[0]["licenseKey"], license_key)
+                self.assertEqual(self.server.bodies()[0]["hwid"], hwid)
+
+    def test_a_check_in_or_a_renewal_keeps_the_session_it_has(self) -> None:
+        _patch_sdk_sleep(self)
+        for refused in ("/auth/heartbeat", "/auth/renew"):
+            with self.subTest(path=refused):
+                self.failures.clear()
+                self.server.requests.clear()
+                client = self._make_client(online_heartbeat=True)
+                client._start_heartbeat_once = lambda: None
+                self.assertTrue(client.login(self.LICENSE_KEY))
+                session_token = client._session_token
+                session_data = client.get_session_data()
+                answer = self.server.refusal(self.LICENSE_KEY, status="success")
+                if refused == "/auth/renew":
+                    self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+                self.server.scripted[refused] = [answer]
+                self.assertTrue(client._heartbeat_tick())
+                self.assertEqual(self.server.paths()[-1], refused)
+                self.assertEqual(
+                    [(reason, exc.code) for reason, exc in self.failures],
+                    [("heartbeat_failed", self.CODE)],
+                )
+                self.assertTrue(self.failures[0][1].transient)
+                self.assertTrue(client.is_authenticated())
+                self.assertEqual(client._session_token, session_token)
+                self.assertEqual(client.get_session_data(), session_data)
 
 
 class SelfBanTests(_FakeServerTestCase):
