@@ -469,7 +469,10 @@ def _read_message_state(path: str) -> List[str]:
         return []
     if not data.strip():
         return []
-    state = json.loads(data.decode("utf-8"))
+    try:
+        state = json.loads(data.decode("utf-8"))
+    except RecursionError:
+        state = None
     shown = state.get("shownMessages") if isinstance(state, dict) else None
     if not isinstance(shown, list):
         raise ValueError("not an AuthForge message state file")
@@ -477,13 +480,16 @@ def _read_message_state(path: str) -> List[str]:
 
 
 def _record_shown_message(path: str, message_id: str) -> None:
-    """Add an id to the state file, which is read again first: another client
-    or another copy of the app may have written to it."""
+    """Add an id to the state file, which is read again before and after:
+    another client or another copy of the app may be writing to it too."""
     with _message_state_lock:
-        shown = [entry for entry in _read_message_state(path) if entry != message_id]
-        shown = (shown + [message_id])[-_MESSAGE_STATE_LIMIT:]
-        text = json.dumps({"shownMessages": shown}, separators=(",", ":")) + "\n"
-        _write_file_atomic(path, text.encode("utf-8"))
+        for _ in range(3):
+            shown = _read_message_state(path)
+            if message_id in shown:
+                return
+            shown = (shown + [message_id])[-_MESSAGE_STATE_LIMIT:]
+            text = json.dumps({"shownMessages": shown}, separators=(",", ":")) + "\n"
+            _write_file_atomic(path, text.encode("utf-8"))
 
 
 def _parse_iso8601_ms(value: str) -> Optional[float]:
@@ -1872,7 +1878,7 @@ class AuthForgeClient:
             remember = message["show_once"] and self.message_state_path is not None
             if remember:
                 try:
-                    if message["id"] in _read_message_state(self.message_state_path):
+                    if message["id"] in self._try_message_state(_read_message_state, self.message_state_path):
                         continue
                 except (OSError, ValueError) as exc:
                     self._warn_message_state(exc)
@@ -1885,9 +1891,20 @@ class AuthForgeClient:
                 continue
             if remember:
                 try:
-                    _record_shown_message(self.message_state_path, message_id)
+                    self._try_message_state(_record_shown_message, self.message_state_path, message_id)
                 except (OSError, ValueError) as exc:
                     self._warn_message_state(exc)
+
+    def _try_message_state(self, action: Callable[..., Any], *args: Any) -> Any:
+        """Read or write the state file. Windows refuses access to a file that
+        another copy of the app is replacing, so a failure is tried again for
+        a tenth of a second; no longer once the file was reported unusable."""
+        for _ in range(0 if self._message_state_warned else 4):
+            try:
+                return action(*args)
+            except OSError:
+                time.sleep(0.025)
+        return action(*args)
 
     def _warn_message_state(self, exc: BaseException) -> None:
         """Say once that show-once messages cannot be remembered."""

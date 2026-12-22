@@ -319,6 +319,7 @@ def show(message):
 
 client = AuthForgeClient(
     app_id="YOUR_APP_ID",
+    app_secret=None,  # or your app secret, if your app requires it
     public_key="YOUR_PUBLIC_KEY",
     app_version="2.4.1",
     on_message=show,
@@ -331,7 +332,7 @@ if client.login(license_key) and client.is_update_required():
 
 - **Show the text as plain text.** `title` and `body` are text, whatever they look like. Never render them as HTML or Markdown.
 - `on_message` receives each message once per client: during `login()`, `login_from_file()` and `activate_offline()`, before they return, and from the background check that brings a new one. With `online_heartbeat=True` that is within one check-in interval. Editing a message does not deliver it again. If the callback raises, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
-- **Show once.** A message marked **Show once** is delivered once on each computer when you use `message_state_path`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Without `message_state_path` the SDK writes no file, and such a message is delivered once per start.
+- **Show once.** A message marked **Show once** is delivered once on each computer when you use `message_state_path`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message. Without `message_state_path` the SDK writes no file, and such a message is delivered once per start.
 - `get_app_messages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
 - `is_update_required()` compares `app_version` with `get_min_app_version()`, and `is_update_available()` with `get_latest_app_version()`: `True` when your app is older, `False` when it is not, or when you set no such version. The answer is `None` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
 - `validate_license()` delivers no message. An offline file holds the messages and versions from when it was made.

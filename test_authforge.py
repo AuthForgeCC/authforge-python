@@ -2316,6 +2316,13 @@ class AppMessageVectorTests(unittest.TestCase):
         self.addCleanup(client.logout)
         return client
 
+    def _activate(self, clock: dict, file: str, received: list) -> bool:
+        """activate_offline(), answered with ``file``."""
+        client = self._client(clock, on_message=received.append)
+        answer = _urlopen_ok({"status": "success", "file": file})
+        with patch("authforge.urllib.request.urlopen", return_value=answer):
+            return client.activate_offline("TEST-KEY0-0000-0001")
+
     def _answer(self, client: AuthForgeClient, case: dict, call):
         with patch.object(
             client, "_generate_nonce", return_value="0123456789abcdeffedcba9876543210"
@@ -2334,6 +2341,8 @@ class AppMessageVectorTests(unittest.TestCase):
                 key = "TEST-KEY0-0000-0001"
                 if case["surface"] == "offline-file":
                     accepted = client.login_from_file(case["file"])
+                    self.assertTrue(self._activate(clock, case["file"], activated := []))
+                    self.assertEqual(activated, received)
                 elif case["surface"] == "check-in":
                     self.assertTrue(self._answer(client, login_case, lambda: client.login(key)))
                     self.assertEqual(len(client.get_app_messages()), 2)
@@ -2349,6 +2358,8 @@ class AppMessageVectorTests(unittest.TestCase):
                 if "clientNow" in case:
                     clock["wall"] = authforge._parse_iso8601_ms(case["clientNow"]) / 1000.0
                 expected = case["expect"]
+                delivered = (login_case if case["surface"] == "check-in" else case)["expect"]["appMessages"]
+                self.assertEqual(_messages_as_sent(received), delivered)
                 shown = [
                     m for m in expected["appMessages"] if m["id"] in expected.get("currentIds", [m["id"]])
                 ]
@@ -2511,11 +2522,11 @@ class RemoteMessageTests(_FakeServerTestCase):
     def test_a_file_that_is_not_the_sdks_is_never_overwritten(self) -> None:
         self._send(self.ONCE, {**self.ONCE, "id": "msg_3"})
         self.state.parent.mkdir()
-        for content in ('{"theme":"dark"}', "[1]", "not json", '{"shownMessages":"msg_1"}'):
+        for content in ('{"theme":"dark"}', "[1]", "not json", '{"shownMessages":"msg_1"}', "[" * 200_000):
             self.received.clear()
             self.state.write_text(content, "utf-8")
             stderr = io.StringIO()
-            with self.subTest(content), contextlib.redirect_stderr(stderr):
+            with self.subTest(content[:30]), contextlib.redirect_stderr(stderr):
                 self.assertTrue(self._client(message_state_path=str(self.state)).login(self.LICENSE_KEY))
             self.assertEqual(self.received, ["msg_1", "msg_3"])
             self.assertEqual(self.state.read_text("utf-8"), content)
@@ -2523,6 +2534,18 @@ class RemoteMessageTests(_FakeServerTestCase):
         self.state.write_text("", "utf-8")
         self.assertTrue(self._client(message_state_path=self.state).login(self.LICENSE_KEY))
         self.assertEqual(json.loads(self.state.read_text("utf-8")), {"shownMessages": ["msg_1", "msg_3"]})
+
+    def test_a_state_file_another_copy_is_writing_is_tried_again(self) -> None:
+        for errors, tries in ((4, 5), (5, 5), (5, 1)):
+            with self.subTest(errors=errors, tries=tries), patch("authforge.time.sleep"):
+                client = self._client(message_state_path=str(self.state))
+                client._message_state_warned = tries == 1
+                action = MagicMock(side_effect=[PermissionError("in use")] * errors + [["msg_1"]])
+                if errors < tries:
+                    self.assertEqual(client._try_message_state(action, "path"), ["msg_1"])
+                else:
+                    self.assertRaises(PermissionError, client._try_message_state, action, "path")
+                self.assertEqual(action.call_count, tries)
 
     def test_the_state_file_keeps_what_others_wrote_and_a_bounded_number(self) -> None:
         self.state.parent.mkdir()
