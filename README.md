@@ -378,7 +378,7 @@ client = AuthForgeClient(
 )
 ```
 
-Both codes are definitive (`exc.fatal`): the session is cleared before `on_failure` runs, and `is_authenticated()` is `False`. **The SDK does not close your app**, as with every other failure; only `exit_on_failure=True` ends the process, and only when there is no `on_failure` or it raises. `on_failure` can run on the background thread, so signal your main thread from it (see [Background check failures](#background-check-failures)). `validate_license()` returns the code in `code` and your text in `kill_switch_message` (the key is absent when there is none); `activate_offline()` raises the error; `get_last_failure()["error"]` holds it after a failed `login()` or background check. `str(exc)` is `kill_switch`, followed by `: ` and your text when there is one.
+Both codes are definitive (`exc.fatal`). When a check-in or a renewal is refused with one, the session is cleared before `on_failure` runs, and `is_authenticated()` is `False`. A `login()` refused with `kill_switch` starts no session and returns `False`; if the same client still holds an earlier session, the failed login leaves that one as it is, and it ends at its own next check-in or renewal. **The SDK does not close your app**, as with every other failure; only `exit_on_failure=True` ends the process, and only when there is no `on_failure` or it raises. `on_failure` can run on the background thread, so signal your main thread from it (see [Background check failures](#background-check-failures)). `validate_license()` returns the code in `code` and your text in `kill_switch_message` (the key is absent when there is none); `activate_offline()` raises the error; `get_last_failure()["error"]` holds it after a failed `login()` or background check. `str(exc)` is `kill_switch`, followed by `: ` and your text when there is one.
 
 **When it arrives:**
 
@@ -466,7 +466,7 @@ Recognized server errors (`KNOWN_SERVER_ERRORS`):
 
 **`activate_offline()`** does not trigger `on_failure` or `os._exit` either: it raises `AuthForgeError` (see [Self-serve offline activation](#self-serve-offline-activation)).
 
-**`self_ban()`** does not trigger `on_failure` or `os._exit` either: every failure raises, a server rejection as `ValueError(code)` and a network failure as `AuthForgeError` with `exc.code` `network_error` or `timeout`.
+**`self_ban()`** does not trigger `on_failure` or `os._exit` either: every failure raises, a server rejection as `ValueError(code)` and a network failure as `AuthForgeError` with `exc.code` `network_error` or `timeout`. The server signs no self-ban answer, so one that carries `kill_switch` or `signed_out` is raised as `ValueError("unexpected_response: <code> without a signed refusal")`.
 
 Request retries are automatic inside the internal HTTP layer, and every attempt carries a fresh nonce:
 - `rate_limited`, or HTTP 429 with no error code: retry after 2s, then 5s (max 3 attempts total)

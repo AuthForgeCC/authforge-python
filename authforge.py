@@ -1695,7 +1695,11 @@ class AuthForgeClient:
         revoked too; with only a license key it cannot. ``blacklist_ip`` is
         off by default: an IP address is often shared (an office, a school, a
         carrier NAT), and blocking it locks out everyone behind it. Raises on
-        any failure and never calls ``on_failure``.
+        any failure and never calls ``on_failure``. A refusal is a plain
+        ``ValueError`` whose text is the server's code; the server signs no
+        self-ban answer, so ``kill_switch`` and ``signed_out`` are never
+        reported from one (``unexpected_response: <code> without a signed
+        refusal``).
         """
         resolved_session = (
             session_token.strip()
@@ -1734,7 +1738,7 @@ class AuthForgeClient:
             }
             response_obj = self._post_json("/auth/selfban", body)
             if not self._is_success_status(response_obj.get("status")):
-                raise ValueError(self._server_failure(response_obj)[1])
+                raise self._self_ban_refusal(response_obj)
             return response_obj
 
         resolved_license = explicit_license or current_license
@@ -1754,8 +1758,18 @@ class AuthForgeClient:
         }
         response_obj = self._post_json("/auth/selfban", body)
         if not self._is_success_status(response_obj.get("status")):
-            raise ValueError(self._server_failure(response_obj)[1])
+            raise self._self_ban_refusal(response_obj)
         return response_obj
+
+    def _self_ban_refusal(self, response_obj: Dict[str, Any]) -> ValueError:
+        """The plain ``ValueError`` of a refused self-ban: its text is the
+        message of the unsigned answer, as always. The server signs no
+        self-ban answer, so the two codes that only a signed refusal may
+        carry are ``unexpected_response`` here, as in :meth:`_failure_from`."""
+        code, message = self._server_failure(response_obj)
+        if code in _SIGNED_ONLY_ERROR_CODES:
+            message = f"unexpected_response: {code} without a signed refusal"
+        return ValueError(message)
 
     def _start_heartbeat_once(self) -> None:
         with self._lock:

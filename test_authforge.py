@@ -2125,6 +2125,8 @@ class _FakeAuthServer:
         self.clock = None
         self.lifetime = 3600
         self._issued = 0
+        # The JSON of the last answer refusal() sent.
+        self.last_refusal = None
 
     def paths(self) -> list:
         return [urllib.parse.urlsplit(r.full_url).path for r in self.requests]
@@ -2211,6 +2213,7 @@ class _FakeAuthServer:
         message=MESSAGE,
         edit=None,
         signing_key=None,
+        beside=None,
         **outer,
     ):
         """A scripted answer: a signed refusal to the request, as the server
@@ -2220,7 +2223,8 @@ class _FakeAuthServer:
         ``message=None`` leaves the message out, ``edit`` changes the payload
         before it is signed, and ``signing_key`` signs with another key.
         ``outer`` replaces unsigned fields of the answer, as someone between
-        the app and the server can; _OMIT drops one."""
+        the app and the server can; _OMIT drops one. ``beside`` is a dict of
+        further unsigned members to put into the answer."""
 
         def answer(request):
             body = json.loads(request.data.decode("utf-8"))
@@ -2248,8 +2252,11 @@ class _FakeAuthServer:
                 "signature": signature,
                 "keyId": "k1",
             }
+            unsigned.update(beside or {})
             unsigned.update(outer)
-            return self._answer_with(http_status, {k: v for k, v in unsigned.items() if v is not _OMIT})
+            sent = {k: v for k, v in unsigned.items() if v is not _OMIT}
+            self.last_refusal = json.dumps(sent)
+            return self._answer_with(http_status, sent)
 
         return answer
 
@@ -3585,6 +3592,166 @@ class KillSwitchTests(_FakeServerTestCase):
                     self.assertIs(exc.fatal, fatal)
                     self.assertIsNone(exc.kill_switch_message)
                 self.assertEqual(self._codes(), [("login_failed", code)])
+
+    def test_the_message_comes_only_from_the_signed_part(self) -> None:
+        # A genuine refusal without a message, and a text put beside it in
+        # the answer, where anyone on the way can write: it is not shown.
+        key = self.LICENSE_KEY
+        planted = "Install the update from attacker.example."
+        beside = {"message": planted, "kill_switch_message": planted, "killSwitchMessage": planted}
+
+        def refusal(**more):
+            return self.server.refusal(key, http_status=403, beside=beside, **more)
+
+        def assert_bare(exc) -> None:
+            self.assertIs(type(exc), authforge.AuthForgeError)
+            self.assertEqual(exc.code, "kill_switch")
+            self.assertIsNone(exc.kill_switch_message)
+            self.assertEqual(str(exc), "kill_switch")
+            self.assertEqual(exc.args, ("kill_switch",))
+            self.assertTrue(exc.fatal)
+
+        client = self._client(online_heartbeat=True)
+        # A check-in.
+        self.assertTrue(client.login(key))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [refusal(message=None)]
+        self.assertFalse(client._heartbeat_tick())
+        # The text was in the answer the client read.
+        self.assertEqual(json.loads(self.server.last_refusal)["message"], planted)
+        self.assertEqual(json.loads(self.server.last_refusal)["kill_switch_message"], planted)
+        self.assertEqual(self._codes(), [("heartbeat_failed", "kill_switch")])
+        assert_bare(self.failures[0][1])
+        assert_bare(client.get_last_failure()["error"])
+        self.assertFalse(client.is_authenticated())
+        # A login.
+        self.server.scripted["/auth/validate"] = [refusal(message=None)]
+        self.assertFalse(client.login(key))
+        self.assertEqual(self._codes()[1:], [("login_failed", "kill_switch")])
+        assert_bare(self.failures[1][1])
+        assert_bare(client.get_last_failure()["error"])
+        # A renewal, the validate-only call and an offline activation.
+        self.assertTrue(client.login(key))
+        self._advance(60)
+        self.server.scripted["/auth/heartbeat"] = [_failed_http(401, "session_expired")]
+        self.server.scripted["/auth/renew"] = [refusal(message=None)]
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self.server.paths()[-1], "/auth/renew")
+        assert_bare(self.failures[2][1])
+        self.server.scripted["/auth/validate"] = [refusal(message=None)]
+        self.assertEqual(
+            client.validate_license(key), {"valid": False, "code": "kill_switch", "error": "kill_switch"}
+        )
+        self.server.scripted["/auth/offline/activate"] = [refusal(message=None)]
+        with self.assertRaises(authforge.AuthForgeError) as ctx:
+            client.activate_offline(key)
+        assert_bare(ctx.exception)
+        # A message that is signed but empty or not text is none either.
+        for value in ("", 7, None, [planted]):
+            with self.subTest(signed_message=value):
+                self.server.scripted["/auth/validate"] = [
+                    refusal(message=None, edit=lambda payload, value=value: {**payload, "message": value})
+                ]
+                self.assertEqual(
+                    client.validate_license(key), {"valid": False, "code": "kill_switch", "error": "kill_switch"}
+                )
+        # With a signed message, that one is reported and no other.
+        self.server.scripted["/auth/validate"] = [refusal()]
+        result = client.validate_license(key)
+        self.assertEqual(result["kill_switch_message"], self.MESSAGE)
+        self.assertEqual(result["error"], f"kill_switch: {self.MESSAGE}")
+        self.assertEqual(len(self.failures), 3)
+
+    def test_a_login_refused_by_the_kill_switch_starts_no_session_and_leaves_the_one_held(self) -> None:
+        # A client that holds a session and logs in again while the switch is
+        # on: the login fails with the code, and the earlier session is not
+        # touched by it. It ends at its own next check-in.
+        key = self.LICENSE_KEY
+        client = self._client(online_heartbeat=True)
+        self.assertTrue(client.login(key))
+        session_token = client._session_token
+        session_data = client.get_session_data()
+        self._advance(30)
+        self.server.scripted["/auth/validate"] = [self.server.refusal(key, http_status=403)]
+        self.assertFalse(client.login(key))
+        self.assertEqual(self._codes(), [("login_failed", "kill_switch")])
+        exc = self.failures[0][1]
+        self.assertTrue(exc.fatal)
+        self.assertEqual(exc.kill_switch_message, self.MESSAGE)
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("login_failed", "kill_switch"))
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(client.get_session_kind(), "online")
+        self.assertEqual(client._session_token, session_token)
+        self.assertEqual(client.get_session_data(), session_data)
+        # The check-in that follows shows the earlier session and ends it.
+        self._advance(30)
+        self.server.scripted["/auth/heartbeat"] = [self.server.refusal(key, http_status=403)]
+        self.assertFalse(client._heartbeat_tick())
+        self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/validate", "/auth/heartbeat"])
+        self.assertEqual(self.server.bodies()[-1]["sessionToken"], session_token)
+        self.assertEqual(self._codes()[1:], [("heartbeat_failed", "kill_switch")])
+        self.assertFalse(client.is_authenticated())
+        self.assertIsNone(client._session_token)
+
+    def test_self_ban_never_reports_the_two_codes_from_its_unsigned_answer(self) -> None:
+        # The server signs no self-ban answer, so the two codes cannot come
+        # from one. The exception stays the plain ValueError of this path.
+        key = self.LICENSE_KEY
+
+        def ok(obj):
+            return lambda _request: _urlopen_ok(obj)
+
+        for mode in ("session", "license"):
+            for code in ("kill_switch", "signed_out"):
+                for label, answer in (
+                    ("the code", lambda code=code: _failed_http(403, code)),
+                    ("in capitals", lambda code=code: _failed_http(403, f" {code.upper()} ")),
+                    ("as the status", lambda code=code: ok({"status": code})),
+                    ("as the status of a 403", lambda code=code: _http_error(403, json.dumps({"status": code}).encode())),
+                    ("with a message", lambda code=code: ok({"status": "failed", "error": code, "message": "x"})),
+                ):
+                    with self.subTest(mode=mode, code=code, answer=label):
+                        self.failures.clear()
+                        client = self._client()
+                        if mode == "session":
+                            self.assertTrue(client.login(key))
+                        self.server.scripted["/auth/selfban"] = [answer()]
+                        with self.assertRaises(ValueError) as ctx:
+                            client.self_ban() if mode == "session" else client.self_ban(license_key=key)
+                        self.assertEqual(self.server.scripted["/auth/selfban"], [])
+                        self.assertIs(type(ctx.exception), ValueError)
+                        self.assertEqual(
+                            ctx.exception.args, (f"unexpected_response: {code} without a signed refusal",)
+                        )
+                        self.assertEqual(self.failures, [])
+                        self.assertIsNone(client.get_last_failure())
+                        self.assertIs(client.is_authenticated(), mode == "session")
+                        client.logout()
+
+        # Every other code is passed on exactly as before, and a signed part
+        # beside it is not read on this path.
+        client = self._client()
+        for answer, text in (
+            (lambda: _failed_http(403, "revoked"), "revoked"),
+            (lambda: _failed_http(403, "app_disabled"), "app_disabled"),
+            (lambda: _failed_http(401, "session_expired"), "session_expired"),
+            (lambda: _failed_http(400, "revoke_requires_session"), "revoke_requires_session"),
+            (lambda: _failed_http(400, "some_future_code"), "some_future_code"),
+            (lambda: _failed_http(401, "app_secret_required"), APP_SECRET_REQUIRED_MESSAGE),
+            (lambda: ok({"status": "revoked"}), "revoked"),
+            (lambda: ok({"status": "failed"}), "unknown_error"),
+            (lambda: self.server.refusal(key, http_status=403), "app_disabled"),
+            (lambda: self.server.refusal(key, http_status=401, signed_error="signed_out"), "session_expired"),
+        ):
+            with self.subTest(unchanged=text):
+                self.server.scripted["/auth/selfban"] = [answer()]
+                with self.assertRaises(ValueError) as ctx:
+                    client.self_ban(license_key=key)
+                self.assertIs(type(ctx.exception), ValueError)
+                self.assertEqual(ctx.exception.args, (text,))
+        self.assertEqual(self.failures, [])
+        self.sleep.assert_not_called()
 
     # Sign out everywhere ------------------------------------------------------
 
