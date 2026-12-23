@@ -993,6 +993,11 @@ _MACHINE_ID_RE = re.compile(r"[0-9a-f-]+")
 _ALL_ZERO_MACHINE_ID_RE = re.compile(r"[0-]+")
 _IOREG_PLATFORM_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([^"]+)"')
 _ASCII_WS_SPLIT_RE = re.compile(r"[ \t\r\n]+")
+# The legacy fingerprint's disk input on macOS (see _macos_disk_input()).
+_UUID_TOKEN_RE = re.compile(
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+)
+_MACOS_VOLUME_MOUNT_POINTS = ("/System/Volumes/Data", "/")
 
 
 def hwid_from_machine_id(app_id: str, machine_id: str) -> str:
@@ -1068,6 +1073,38 @@ def parse_ioreg_platform_uuid(output: Optional[str]) -> Optional[str]:
         return None
     match = _IOREG_PLATFORM_UUID_RE.search(output)
     return match.group(1) if match else None
+
+
+def _macos_disk_input(report: str) -> str:
+    """The disk input of the legacy fingerprint on macOS, from the text that
+    ``system_profiler SPStorageDataType`` prints: the volume UUID of the data
+    volume, or of the root volume where there is no data volume, in lower
+    case; ``"empty"`` when the report names neither.
+
+    Until 3.2.0 the input was the first 256 characters of the report. They
+    hold the free space of the first volume in bytes, and which volume comes
+    first depends on what is mounted, so the fingerprint was new on nearly
+    every start. The data volume's UUID stays until the volume is erased.
+
+    Only values are read (the mount point's path, the shape of the UUID),
+    never the labels, so the language of the report does not matter.
+    ``hwid_vectors.json`` (``macosDiskInput``) pins this for every SDK.
+    """
+    lines = [line.strip(" \t\r\n\v\f") for line in str(report).split("\n")]
+    for mount_point in _MACOS_VOLUME_MOUNT_POINTS:
+        ending = f": {mount_point}"
+        at = next((i for i, line in enumerate(lines) if line.endswith(ending)), None)
+        if at is None:
+            continue
+        # The lines of one volume, up to the blank line that ends them.
+        for line in lines[at + 1 :]:
+            if line == "":
+                break
+            token = _UUID_TOKEN_RE.search(line)
+            if token:
+                # Hex digits and hyphens only, so this is ASCII lower case.
+                return token.group(0).lower()
+    return "empty"
 
 
 def parse_reg_query_machine_guid(output: Optional[str]) -> Optional[str]:
@@ -2914,10 +2951,28 @@ class AuthForgeClient:
                     return out
                 return self._run_command(["udevadm", "info", "--query=property", "--name=sda"])
             if "darwin" in system:
-                return self._run_command(["system_profiler", "SPStorageDataType"])
+                # The whole report, as printed: the volume UUID is looked up
+                # in it. _run_command() would compact it and keep 256
+                # characters, which hold the free space of the first volume.
+                report = self._command_output(["system_profiler", "SPStorageDataType"])
+                return "unavailable" if report is None else _macos_disk_input(report)
         except Exception:
             pass
         return "disk-unavailable"
+
+    def _command_output(self, command: list[str]) -> Optional[str]:
+        """What ``command`` printed, as it printed it, or ``None`` when it
+        could not run, failed or took longer than 2 s: the same run as
+        :meth:`_run_command`, without its compaction and cut."""
+        try:
+            output = subprocess.check_output(
+                command,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            return output.decode("utf-8", errors="ignore")
+        except Exception:
+            return None
 
     def _run_command(self, command: list[str]) -> str:
         try:

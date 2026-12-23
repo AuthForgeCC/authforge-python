@@ -2146,9 +2146,10 @@ class HwidV2Tests(unittest.TestCase):
             "authforge.sys.stderr", io.StringIO()
         ), patch.object(authforge.uuid, "getnode", return_value=_REAL_NODE):
             client = self._make_client()
-            # The disk input is read once and held: on macOS it is the start of
-            # the system_profiler storage report, which holds the free space
-            # of the first volume and so differs from one run to the next.
+            # The disk input is read once and held: its command has a 2 s
+            # deadline, and one that answers in time on one run and not on the
+            # next gives two inputs. (Up to 3.2.0 the input on macOS also held
+            # the free space of the first volume.)
             disk = client._safe_disk_serial()
             with patch.object(authforge.AuthForgeClient, "_safe_disk_serial", return_value=disk):
                 material = f"mac:aabbccddeeff|cpu:{client._safe_cpu_info()}|disk:{disk}"
@@ -2417,6 +2418,126 @@ class HwidV2Tests(unittest.TestCase):
                     authforge.normalize_machine_id("3f2504e04f8911d39a0c0305e82c3301"),
                 )
         self.assertEqual(reasons, [f"{missing} does not exist", f"{empty} holds no usable id"])
+
+    # The disk input of the legacy fingerprint ---------------------------------
+
+    def _on(self, system: str, output):
+        """``_safe_disk_serial()`` of a client on a pretend ``system`` whose
+        commands print ``output`` (bytes), or raise it (an exception).
+        Returns the input and the commands run."""
+        client = self._make_client(hwid_override="disk-input-test")
+        kwargs = {"side_effect": output} if isinstance(output, BaseException) else {"return_value": output}
+        with patch.object(authforge.platform, "system", return_value=system), patch.object(
+            authforge.subprocess, "check_output", **kwargs
+        ) as run:
+            value = client._safe_disk_serial()
+        return value, run.call_args_list
+
+    def test_macos_disk_input_vectors(self) -> None:
+        section = self.vectors["macosDiskInput"]
+        self.assertGreaterEqual(len(section["cases"]), 13)
+        for case in section["cases"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(authforge._macos_disk_input(case["report"]), case["expected"])
+        expected = {case["expected"] for case in section["cases"]}
+        # The cases cover the data volume, the root volume and neither.
+        self.assertIn("empty", expected)
+        self.assertEqual(len(expected), 3)
+
+    def test_on_macos_the_disk_input_is_the_data_volumes_uuid_from_the_whole_report(self) -> None:
+        cases = {case["name"]: case for case in self.vectors["macosDiskInput"]["cases"]}
+        report = cases["data_volume"]["report"]
+        uuid_text = cases["data_volume"]["expected"]
+        # The UUID is beyond the 256 characters 3.2.0 kept, and the free
+        # space is within them.
+        self.assertGreater(" ".join(report.split()).lower().index(uuid_text), 256)
+        self.assertIn("bytes)", " ".join(report.split())[:256])
+        value, runs = self._on("Darwin", report.encode("utf-8"))
+        self.assertEqual(value, uuid_text)
+        self.assertRegex(value, r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        # The same command, deadline and stderr handling as 3.2.0.
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0].args, (["system_profiler", "SPStorageDataType"],))
+        self.assertEqual(runs[0].kwargs, {"stderr": subprocess.DEVNULL, "timeout": 2})
+        # The free space changed, a disk image was mounted, the update mount
+        # is gone: the same input every time.
+        for name in (
+            "data_volume_other_free_space",
+            "data_volume_with_a_disk_image_mounted",
+            "data_volume_without_the_update_mount",
+            "data_volume_crlf",
+        ):
+            with self.subTest(case=name):
+                self.assertNotEqual(cases[name]["report"], report)
+                self.assertEqual(self._on("Darwin", cases[name]["report"].encode("utf-8"))[0], uuid_text)
+        # Bytes that are not UTF-8 are dropped, as they were.
+        self.assertEqual(self._on("Darwin", b"\xff\xfe" + report.encode("utf-8"))[0], uuid_text)
+        # No report, or one that could not be had: as 3.2.0.
+        self.assertEqual(self._on("Darwin", b"")[0], "empty")
+        self.assertEqual(self._on("Darwin", b"Storage:\n\n")[0], "empty")
+        for failure in (
+            subprocess.TimeoutExpired(["system_profiler"], 2),
+            FileNotFoundError(2, "No such file or directory"),
+            subprocess.CalledProcessError(1, ["system_profiler"]),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                self.assertEqual(self._on("Darwin", failure)[0], "unavailable")
+
+    def test_on_macos_the_fingerprint_no_longer_follows_the_free_space(self) -> None:
+        cases = {case["name"]: case for case in self.vectors["macosDiskInput"]["cases"]}
+        client = self._make_client(hwid_override="disk-input-test")
+        fingerprints = set()
+        for name in ("data_volume", "data_volume_other_free_space"):
+            with patch.object(authforge.platform, "system", return_value="Darwin"), patch.object(
+                authforge.subprocess, "check_output", return_value=cases[name]["report"].encode("utf-8")
+            ), patch.object(AuthForgeClient, "_safe_cpu_info", return_value="test-cpu"):
+                fingerprints.add(client._legacy_fingerprint("aabbccddeeff"))
+        # The other inputs, their order and the hash are the ones of 3.2.0.
+        material = f"mac:aabbccddeeff|cpu:test-cpu|disk:{cases['data_volume']['expected']}"
+        self.assertEqual(fingerprints, {authforge.hashlib.sha256(material.encode("utf-8")).hexdigest()})
+
+    def test_on_windows_and_linux_the_disk_input_is_what_3_2_0_computed(self) -> None:
+        # The command's output with its white space compacted, cut at 256
+        # characters: nothing of the macOS change reaches these systems.
+        mac_report = next(
+            c["report"] for c in self.vectors["macosDiskInput"]["cases"] if c["name"] == "data_volume"
+        )
+        long_output = "SerialNumber  \r\r\n" + "  \r\r\n".join(f"SERIAL-{i:04d}" for i in range(60)) + "  \r\r\n"
+        for system, command in (
+            ("Windows", ["wmic", "diskdrive", "get", "serialnumber"]),
+            ("Linux", ["lsblk", "-ndo", "SERIAL"]),
+        ):
+            for label, output in (("serials", long_output), ("a macOS storage report", mac_report)):
+                with self.subTest(system=system, output=label):
+                    value, runs = self._on(system, output.encode("utf-8"))
+                    compact = " ".join(output.split())
+                    self.assertGreater(len(compact), 256)
+                    self.assertEqual(value, compact[:256])
+                    self.assertEqual([run.args for run in runs], [(command,)])
+                    self.assertEqual(runs[0].kwargs, {"stderr": subprocess.DEVNULL, "timeout": 2})
+            with self.subTest(system=system, output="nothing"):
+                value, runs = self._on(system, b" \n")
+                self.assertEqual(value, "empty")
+                self.assertEqual(len(runs), 1)
+            with self.subTest(system=system, output="the command cannot run"):
+                value, runs = self._on(system, FileNotFoundError(2, "No such file or directory"))
+                self.assertEqual(value, "unavailable")
+                self.assertEqual(len(runs), 1)
+        self.assertEqual(self._on("FreeBSD", b"anything")[0], "disk-unavailable")
+
+    @unittest.skipUnless(sys.platform == "darwin", "the live storage report check runs on macOS only")
+    def test_live_macos_disk_input_is_a_volume_uuid_and_stays(self) -> None:
+        def report() -> str:
+            return subprocess.run(
+                ["system_profiler", "SPStorageDataType"], capture_output=True, timeout=60, check=True
+            ).stdout.decode("utf-8", errors="ignore")
+
+        first = authforge._macos_disk_input(report())
+        self.assertRegex(first, r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        self.assertEqual(authforge._macos_disk_input(report()), first)
+        # The client runs the same command with its 2 s deadline.
+        client = self._make_client(hwid_override="disk-input-test")
+        self.assertIn(client._safe_disk_serial(), (first, "unavailable"))
 
     @unittest.skipUnless(sys.platform == "win32", "live MachineGuid check runs on Windows only")
     def test_live_windows_hwid_is_the_registry_machine_guid(self) -> None:
@@ -5890,6 +6011,41 @@ class HwidOverrideRequiredTests(_FakeServerTestCase):
                 mac = f"{authforge.uuid._random_getnode():012x}"
                 self.assertTrue(AuthForgeClient._is_random_node(mac), mac)
         self.assertFalse(AuthForgeClient._is_random_node("mac-unavailable"))
+
+    def test_the_rule_matches_the_shared_vectors(self) -> None:
+        path = Path(__file__).resolve().parent / "hwid_vectors.json"
+        with path.open(encoding="utf-8") as handle:
+            section = json.load(handle)["unusable"]
+        self.assertGreaterEqual(len(section["pythonNode"]), 8)
+        self.assertEqual({case["usable"] for case in section["pythonNode"]}, {True, False})
+        for case in section["pythonNode"]:
+            with self.subTest(case=case["name"]):
+                # The rule itself: usable means the address input is not the
+                # random number uuid.getnode() makes up.
+                self.assertIs(AuthForgeClient._is_random_node(case["node"]), not case["usable"])
+                # And a client on such a machine. An input that is no number
+                # is uuid.getnode() failing.
+                try:
+                    node = int(case["node"], 16)
+                except ValueError:
+                    self.assertEqual(case["node"], "mac-unavailable")
+                    node = OSError("no node")
+                with _fake_machine(self.UNREADABLE, self.UNREADABLE, node=node):
+                    client = self._make_client()
+                    if case["usable"]:
+                        self.assertEqual(client.get_hwid_source(), "legacy")
+                        self.assertEqual(client.get_hwid(), _legacy_hwid("app-id", case["node"]))
+                        self.assertEqual(client.validate_license(self.LICENSE_KEY)["valid"], True)
+                    else:
+                        self.assertEqual(client.get_hwid_source(), section["source"])
+                        self.assertEqual(client.get_hwid(), "")
+                        self.assertEqual(client.validate_license(self.LICENSE_KEY)["code"], section["code"])
+                        with self.assertRaises(authforge.AuthForgeError) as ctx:
+                            client.create_activation_request()
+                        self.assertEqual(ctx.exception.code, section["code"])
+        self.assertEqual(section["code"], "hwid_override_required")
+        self.assertIn(section["code"], authforge.DEFINITIVE_ERROR_CODES)
+        self.assertEqual(section["source"], "unavailable")
 
     def test_a_readable_machine_id_or_an_override_is_never_refused(self) -> None:
         no_node = AssertionError("the network address is not looked at")
