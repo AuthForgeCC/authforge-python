@@ -2457,7 +2457,7 @@ class HwidV2Tests(unittest.TestCase):
         self.assertRegex(value, r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
         # The same command, deadline and stderr handling as 3.2.0.
         self.assertEqual(len(runs), 1)
-        self.assertEqual(runs[0].args, (["system_profiler", "SPStorageDataType"],))
+        self.assertEqual(runs[0].args, (["/usr/sbin/system_profiler", "SPStorageDataType"],))
         self.assertEqual(runs[0].kwargs, {"stderr": subprocess.DEVNULL, "timeout": 2})
         # The free space changed, a disk image was mounted, the update mount
         # is gone: the same input every time.
@@ -2529,7 +2529,7 @@ class HwidV2Tests(unittest.TestCase):
     def test_live_macos_disk_input_is_a_volume_uuid_and_stays(self) -> None:
         def report() -> str:
             return subprocess.run(
-                ["system_profiler", "SPStorageDataType"], capture_output=True, timeout=60, check=True
+                ["/usr/sbin/system_profiler", "SPStorageDataType"], capture_output=True, timeout=60, check=True
             ).stdout.decode("utf-8", errors="ignore")
 
         first = authforge._macos_disk_input(report())

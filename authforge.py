@@ -2954,7 +2954,7 @@ class AuthForgeClient:
                 # The whole report, as printed: the volume UUID is looked up
                 # in it. _run_command() would compact it and keep 256
                 # characters, which hold the free space of the first volume.
-                report = self._command_output(["system_profiler", "SPStorageDataType"])
+                report = self._command_output(["/usr/sbin/system_profiler", "SPStorageDataType"])
                 return "unavailable" if report is None else _macos_disk_input(report)
         except Exception:
             pass
