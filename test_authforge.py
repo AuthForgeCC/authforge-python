@@ -33,6 +33,36 @@ import authforge
 from authforge import AuthForgeClient, format_activation_request, parse_license_file, verify_license_file
 
 
+def _no_network_address() -> bool:
+    """True on a machine without a network address, where ``uuid.getnode()``
+    is a random number (a container started without a network)."""
+    try:
+        return bool(authforge.uuid.getnode() & (1 << 40))
+    except Exception:
+        return False
+
+
+# No address and no readable OS machine id either: the SDK has no HWID to
+# derive there, and a client without ``hwid_override`` fails with
+# ``hwid_override_required``.
+_NO_NETWORK_ADDRESS = _no_network_address()
+_NO_DEVICE_ID = _NO_NETWORK_ADDRESS and authforge._read_os_machine_id() is None
+
+
+@pytest.fixture(autouse=True)
+def _a_machine_with_a_network_address():
+    """Many tests build a client without ``hwid_override`` and need it to have
+    an HWID, also when they make the machine id unreadable. On a machine
+    without a network address each test runs with a fixed hardware address
+    in place of the random number, so the suite does not depend on where it
+    runs. The tests of the case without an address set their own."""
+    if not _NO_NETWORK_ADDRESS:
+        yield
+        return
+    with patch.object(authforge.uuid, "getnode", return_value=0x02AF05000001):
+        yield
+
+
 def _patch_sdk_sleep(test: unittest.TestCase) -> MagicMock:
     """Mock `time.sleep` as the SDK sees it, and nothing else.
 
@@ -468,6 +498,11 @@ class HeartbeatFailureTests(unittest.TestCase):
             auto_renew=False,
             on_failure=lambda reason, exc: self.failures.append((reason, exc)),
         )
+        # The session below is put in place by hand. A real one comes from a
+        # login, which is a first use of the HWID: settle it here, so that a
+        # machine on the legacy fallback writes its warning now and not into
+        # the stderr a test reads.
+        self.client.get_hwid()
         validate = next(c for c in self.vectors["cases"] if c["id"] == "validate_success")
         c = self.client
         c._license_key = "license-key"
@@ -914,6 +949,7 @@ class HeartbeatFailureTests(unittest.TestCase):
             "offline_activation_requires_seats",
             "offline_activation_limit_reached",
             "offline_file_rejected",
+            "hwid_override_required",
         }
         self.assertEqual(authforge.DEFINITIVE_ERROR_CODES, definitive)
         self.assertEqual(authforge.TRANSIENT_ERROR_CODES & definitive, frozenset())
@@ -1239,7 +1275,7 @@ class OfflineLicenseFileTests(unittest.TestCase):
                 self.assertEqual(failures, [("login_failed", "invalid_key")])
                 self.assertEqual(len(posts), 1)
                 self.assertEqual(posts[0][0], "/auth/validate")
-                self.assertEqual(sorted(posts[0][1]), ["appId", "hwid", "licenseKey", "nonce"])
+                self.assertEqual(sorted(posts[0][1]), ["appId", "hwid", "hwidSource", "licenseKey", "nonce"])
                 self.assertFalse(client.is_authenticated())
 
     def test_offline_self_ban_is_local_error_and_never_posts(self) -> None:
@@ -1520,6 +1556,7 @@ class SelfServeActivationTests(unittest.TestCase):
         self.assertEqual(request.get_header("Content-type"), "application/json")
         body = json.loads(request.data.decode("utf-8"))
         self.assertEqual(sorted(body), sorted(spec["bodyFields"]))
+        self.assertEqual(body["hwidSource"], "override")
         self.assertEqual(body["appId"], self.config["appId"])
         self.assertEqual(body["appSecret"], self.config["appSecret"])
         self.assertEqual(body["licenseKey"], self.config["licenseKey"])
@@ -1669,8 +1706,9 @@ class SelfServeActivationTests(unittest.TestCase):
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(requests[0].full_url, self.BASE_URL + spec["path"])
                 body = json.loads(requests[0].data.decode("utf-8"))
-                self.assertEqual(list(body), ["appId", "licenseKey", "hwid", "nonce"])
+                self.assertEqual(list(body), ["appId", "licenseKey", "hwid", "nonce", "hwidSource"])
                 self.assertEqual(sorted(body), sorted(f for f in spec["bodyFields"] if f != "appSecret"))
+                self.assertEqual(body["hwidSource"], "override")
                 self.assertEqual(body["appId"], self.config["appId"])
                 self.assertEqual(body["licenseKey"], self.config["licenseKey"])
                 self.assertEqual(body["hwid"], self.config["hwid"])
@@ -1822,6 +1860,80 @@ class SelfServeActivationTests(unittest.TestCase):
         self.assertTrue(authforge.is_transient_error("file_write_failed"))
 
 
+_MACHINE_ID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+# What a read of the machine id gives, as hwid_vectors.json writes it.
+_READ_OK = {"result": "id", "attempt": 1}
+# A hardware address (the multicast bit of its first byte is clear) and what
+# uuid.getnode() returns when it finds none: a random number with that bit set.
+_REAL_NODE = 0xAABBCCDDEEFF
+_RANDOM_NODE = 0x0123456789AB | (1 << 40)
+
+
+class _FakeMachine:
+    """Stands in for ``authforge._read_os_machine_id``. ``construction`` and
+    ``late`` are what the read at construction and the read at the first use
+    of the HWID give, as a case of ``hwid_vectors.json`` writes them:
+    ``{"result": "id", "attempt": n}`` or ``{"result": <a fallback reason>}``;
+    ``None`` is a read that must not happen. ``calls`` records the reads and
+    ``stderr`` what the SDK wrote."""
+
+    def __init__(self, construction=None, late=None, delay: float = 0.0) -> None:
+        self.construction = construction
+        self.late = late
+        self.delay = delay
+        self.calls: list = []
+        self.stderr = io.StringIO()
+
+    def __call__(self, reasons=None, *, late: bool = False, outcome=None):
+        self.calls.append("late" if late else "construction")
+        result = self.late if late else self.construction
+        if result is None:
+            raise AssertionError("this read of the machine id must not happen")
+        if self.delay:
+            time.sleep(self.delay)
+        if result["result"] == "id":
+            if outcome is not None:
+                outcome["attempt"] = result.get("attempt", 1)
+            return _MACHINE_ID
+        if reasons is not None:
+            reasons.append(f"{'late' if late else 'first'} read: {result['result']}")
+        if outcome is not None:
+            outcome["code"] = result["result"]
+        return None
+
+    def warnings(self) -> list:
+        return self.stderr.getvalue().splitlines()
+
+
+@contextlib.contextmanager
+def _fake_machine(construction=None, late=None, *, node=_REAL_NODE, delay: float = 0.0):
+    """A pretend machine for the clients built and used inside the block: the
+    two reads of the machine id (see _FakeMachine), and ``node``: what
+    ``uuid.getnode()`` returns, or an exception it raises. The CPU and disk
+    inputs of the legacy fingerprint are fixed, so no command runs."""
+    machine = _FakeMachine(construction, late, delay)
+    getnode = {"side_effect": node} if isinstance(node, BaseException) else {"return_value": node}
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(authforge, "_read_os_machine_id", machine))
+        machine.getnode = stack.enter_context(patch.object(authforge.uuid, "getnode", **getnode))
+        stack.enter_context(patch.object(AuthForgeClient, "_safe_cpu_info", return_value="test-cpu"))
+        stack.enter_context(patch.object(AuthForgeClient, "_safe_disk_serial", return_value="test-disk"))
+        stack.enter_context(patch("authforge.sys.stderr", machine.stderr))
+        yield machine
+
+
+def _fallback_warning(reason: str) -> str:
+    return f"AuthForge: could not read the OS machine id ({reason}); using the legacy fingerprint as the HWID"
+
+
+def _legacy_hwid(app_id: str, mac: str) -> str:
+    """The HWID of the legacy fallback as 3.2.0 computed it, for the fixed
+    CPU and disk inputs of _fake_machine."""
+    material = f"mac:{mac}|cpu:test-cpu|disk:test-disk"
+    fingerprint = authforge.hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return authforge.hwid_from_machine_id(app_id, "legacy:" + fingerprint)
+
+
 class HwidV2Tests(unittest.TestCase):
     """HWID v2 against the shared hwid_vectors.json."""
 
@@ -1837,7 +1949,7 @@ class HwidV2Tests(unittest.TestCase):
         return AuthForgeClient(app_id=app_id, app_secret=None, public_key=self.DUMMY_KEY, **kwargs)
 
     def test_prefix_matches_vectors(self) -> None:
-        self.assertEqual(self.vectors["version"], 2)
+        self.assertEqual(self.vectors["version"], 3)
         self.assertEqual(authforge.HWID_V2_PREFIX, self.vectors["prefix"])
 
     def test_hwid_vectors(self) -> None:
@@ -1869,14 +1981,18 @@ class HwidV2Tests(unittest.TestCase):
     def test_falls_back_to_legacy_fingerprint(self) -> None:
         with patch.object(authforge, "_read_os_machine_id", return_value=None), patch.object(
             AuthForgeClient, "_legacy_fingerprint", return_value="abc123"
-        ):
+        ), patch("authforge.sys.stderr", io.StringIO()):
             client = self._make_client()
-        self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:abc123"))
+            self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:abc123"))
+        # Settled: nothing is read again.
+        with patch.object(authforge, "_read_os_machine_id", side_effect=AssertionError("must not run")):
+            self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:abc123"))
 
     def test_override_bypasses_derivation(self) -> None:
         with patch.object(authforge, "_read_os_machine_id", side_effect=AssertionError("must not run")):
             client = self._make_client(hwid_override="  custom-hwid  ")
-        self.assertEqual(client.get_hwid(), "custom-hwid")
+            self.assertEqual(client.get_hwid(), "custom-hwid")
+            self.assertEqual(client._hwid_report_fields(), {"hwidSource": "override"})
 
     def test_read_os_machine_id_never_raises(self) -> None:
         with contextlib.ExitStack() as stack:
@@ -1887,8 +2003,35 @@ class HwidV2Tests(unittest.TestCase):
             reasons: list = []
             self.assertIsNone(authforge._read_os_machine_id(reasons))
             self.assertIsNone(authforge._read_os_machine_id())
+            for late in (False, True):
+                outcome: dict = {}
+                self.assertIsNone(authforge._read_os_machine_id(late=late, outcome=outcome))
+                self.assertIn(outcome["code"], self.vectors["report"]["fallbackReasons"])
+                self.assertNotIn("attempt", outcome)
         self.assertTrue(reasons)
         self.assertTrue(all("boom" in reason for reason in reasons), reasons)
+
+    def test_an_unexpected_error_in_a_reader_is_the_reason_error(self) -> None:
+        reader = {
+            "darwin": "_read_macos_platform_uuid",
+            "win32": "_read_windows_machine_guid",
+        }.get(sys.platform, "_read_linux_machine_id" if sys.platform.startswith("linux") else None)
+        if reader is None:
+            self.skipTest("no machine id reader on this platform")
+        outcome: dict = {}
+        reasons: list = []
+        with patch.object(authforge, reader, side_effect=RuntimeError("boom")):
+            self.assertIsNone(authforge._read_os_machine_id(reasons, outcome=outcome))
+        self.assertEqual(outcome, {"code": "error"})
+        self.assertEqual(reasons, ["RuntimeError: boom"])
+
+    def test_a_platform_without_a_source_is_the_reason_no_source(self) -> None:
+        outcome: dict = {}
+        reasons: list = []
+        with patch.object(authforge.sys, "platform", "freebsd14"):
+            self.assertIsNone(authforge._read_os_machine_id(reasons, late=True, outcome=outcome))
+        self.assertEqual(outcome, {"code": "no-source"})
+        self.assertEqual(reasons, ["no machine id source on freebsd14"])
 
     def test_hwid_source(self) -> None:
         with patch.object(authforge, "_read_os_machine_id", return_value="3f2504e0-4f89-11d3-9a0c-0305e82c3301"):
@@ -1901,8 +2044,10 @@ class HwidV2Tests(unittest.TestCase):
             self.assertEqual(self._make_client(hwid_override="custom").get_hwid_source(), "override")
 
     def test_the_fallback_warns_once_naming_the_reason(self) -> None:
-        def unreadable(reasons=None):
+        def unreadable(reasons=None, *, late=False, outcome=None):
             reasons.extend(["/etc/machine-id does not exist", "/var/lib/dbus/machine-id does not exist"])
+            if outcome is not None:
+                outcome["code"] = "no-file"
             return None
 
         stderr = io.StringIO()
@@ -1910,8 +2055,11 @@ class HwidV2Tests(unittest.TestCase):
             AuthForgeClient, "_legacy_fingerprint", return_value="abc123"
         ), patch("authforge.sys.stderr", stderr):
             client = self._make_client()
+            # Nothing is decided, and nothing written, at construction.
+            self.assertEqual(stderr.getvalue(), "")
             client.get_hwid()
             client.get_hwid_source()
+            client.get_hwid()
         self.assertEqual(
             stderr.getvalue(),
             "AuthForge: could not read the OS machine id (/etc/machine-id does not exist; "
@@ -1923,9 +2071,275 @@ class HwidV2Tests(unittest.TestCase):
         with patch.object(
             authforge, "_read_os_machine_id", return_value="3f2504e0-4f89-11d3-9a0c-0305e82c3301"
         ), patch("authforge.sys.stderr", stderr):
-            self._make_client()
-            self._make_client(hwid_override="custom")
+            self._make_client().get_hwid()
+            self._make_client(hwid_override="custom").get_hwid()
         self.assertEqual(stderr.getvalue(), "")
+
+    # The second read ----------------------------------------------------------
+
+    def test_a_machine_id_that_cannot_be_read_at_construction_is_read_once_more_at_the_first_use(self) -> None:
+        license_file = next(c for c in _load_offline_vectors()["cases"] if c["name"] == "good_lifetime")["file"]
+        uses = {
+            "get_hwid": lambda client: client.get_hwid(),
+            "get_hwid_source": lambda client: client.get_hwid_source(),
+            "create_activation_request": lambda client: client.create_activation_request(),
+            "verify_license_file": lambda client: client.verify_license_file(license_file),
+            "login_from_file": lambda client: client.login_from_file(license_file),
+            "login": lambda client: client.login("AF-TEST-0001"),
+            "validate_license": lambda client: client.validate_license("AF-TEST-0001"),
+            "activate_offline": lambda client: self.assertRaises(
+                authforge.AuthForgeError, client.activate_offline, "AF-TEST-0001"
+            ),
+            "self_ban": lambda client: self.assertRaises(ValueError, client.self_ban, license_key="AF-TEST-0001"),
+        }
+        for name, use in uses.items():
+            with self.subTest(first_use=name), _fake_machine(
+                {"result": "timeout"}, _READ_OK, node=AssertionError("no fingerprint is taken")
+            ) as machine, patch.object(
+                AuthForgeClient, "_post_json", return_value={"status": "failed", "error": "invalid_key"}
+            ):
+                client = self._make_client(on_failure=lambda *_: None)
+                # Construction decides nothing: one read, no warning, no fingerprint.
+                self.assertEqual(machine.calls, ["construction"])
+                self.assertEqual(machine.warnings(), [])
+                use(client)
+                self.assertEqual(machine.calls, ["construction", "late"])
+                self.assertEqual(client.get_hwid_source(), "machine-id")
+                self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", _MACHINE_ID))
+                self.assertEqual(client._hwid_report_fields(), {"hwidSource": "machine-id", "hwidRead": "late"})
+                # Settled: no third read, whatever is called.
+                for again in uses.values():
+                    again(client)
+                self.assertEqual(machine.calls, ["construction", "late"])
+                self.assertEqual(machine.warnings(), [])
+                machine.getnode.assert_not_called()
+
+    def test_the_fallback_is_decided_at_the_first_use_with_the_reason_of_the_late_read(self) -> None:
+        with _fake_machine({"result": "timeout"}, {"result": "failed"}) as machine:
+            client = self._make_client()
+            self.assertEqual(machine.calls, ["construction"])
+            self.assertEqual(machine.warnings(), [])
+            machine.getnode.assert_not_called()
+            self.assertEqual(client.get_hwid_source(), "legacy")
+            self.assertEqual(
+                client._hwid_report_fields(),
+                {"hwidSource": "legacy", "hwidFallbackReason": "failed", "hwidFallbackAddress": "found"},
+            )
+            first = client.get_hwid()
+            self.assertEqual(client.get_hwid(), first)
+            self.assertEqual(machine.calls, ["construction", "late"])
+            self.assertEqual(machine.warnings(), [_fallback_warning("late read: failed")])
+
+    def test_the_legacy_fingerprint_is_the_one_3_2_0_computed(self) -> None:
+        # The same inputs in the same order under the same hash: a machine
+        # that was on the fallback keeps its HWID.
+        with _fake_machine({"result": "no-file"}, {"result": "no-file"}):
+            self.assertEqual(self._make_client().get_hwid(), _legacy_hwid("test-app", "aabbccddeeff"))
+        with _fake_machine({"result": "no-file"}, {"result": "no-file"}, node=0x02_42_AC_11_00_02):
+            self.assertEqual(self._make_client().get_hwid(), _legacy_hwid("test-app", "0242ac110002"))
+        with _fake_machine({"result": "no-file"}, {"result": "no-file"}, node=OSError("no node")):
+            client = self._make_client()
+            self.assertEqual(client.get_hwid(), _legacy_hwid("test-app", "mac-unavailable"))
+            self.assertEqual(client._hwid_report_fields()["hwidFallbackAddress"], "none")
+        # The real inputs, composed as 3.2.0 composed them.
+        with patch.object(authforge, "_read_os_machine_id", return_value=None), patch(
+            "authforge.sys.stderr", io.StringIO()
+        ), patch.object(authforge.uuid, "getnode", return_value=_REAL_NODE):
+            client = self._make_client()
+            material = f"mac:aabbccddeeff|cpu:{client._safe_cpu_info()}|disk:{client._safe_disk_serial()}"
+            fingerprint = authforge.hashlib.sha256(material.encode("utf-8")).hexdigest()
+            self.assertEqual(client._legacy_fingerprint(), fingerprint)
+            self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:" + fingerprint))
+
+    def test_concurrent_first_uses_settle_once(self) -> None:
+        for late, source in (({"result": "timeout"}, "legacy"), (_READ_OK, "machine-id")):
+            with self.subTest(source=source), _fake_machine({"result": "timeout"}, late, delay=0.2) as machine:
+                client = self._make_client()
+                barrier = threading.Barrier(8)
+                seen: list = []
+
+                def use(index: int) -> None:
+                    barrier.wait(timeout=10)
+                    value = (
+                        client.get_hwid()
+                        if index % 2
+                        else (client.get_hwid_source(), client._hwid_report_fields()["hwidSource"])
+                    )
+                    seen.append(value)
+
+                threads = [threading.Thread(target=use, args=(i,)) for i in range(8)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=30)
+                self.assertEqual(len(seen), 8)
+                self.assertEqual(machine.calls, ["construction", "late"])
+                self.assertEqual({v for v in seen if isinstance(v, str)}, {client.get_hwid()})
+                self.assertEqual({v for v in seen if isinstance(v, tuple)}, {(source, source)})
+                self.assertEqual(len(machine.warnings()), 1 if source == "legacy" else 0)
+
+    # The report ---------------------------------------------------------------
+
+    def test_the_report_words_are_the_ones_of_the_vectors(self) -> None:
+        report = self.vectors["report"]
+        self.assertEqual(list(authforge._HWID_REPORT_SOURCES), report["sources"])
+        self.assertEqual(list(authforge._HWID_READS), report["reads"])
+        self.assertEqual(list(authforge._HWID_FALLBACK_REASONS), report["fallbackReasons"])
+        self.assertEqual(list(authforge._HWID_FALLBACK_ADDRESSES), report["fallbackAddresses"])
+        self.assertEqual(report["fields"], ["hwidSource", "hwidRead", "hwidFallbackReason", "hwidFallbackAddress"])
+        self.assertEqual(report["paths"], ["/auth/validate", "/auth/renew", "/auth/offline/activate"])
+
+    def test_every_report_case_from_construction_to_the_first_use(self) -> None:
+        report = self.vectors["report"]
+        self.assertGreaterEqual(len(report["cases"]), 16)
+        reasons_seen = set()
+        for case in report["cases"]:
+            with self.subTest(case=case["name"]):
+                expect = case["expect"]
+                self.assertEqual(
+                    authforge._hwid_report_fields(
+                        expect["source"], expect.get("read"), expect.get("reason"), expect.get("address")
+                    ),
+                    case["fields"],
+                )
+                node = {"found": _REAL_NODE, "none": 0, None: AssertionError("no fingerprint is taken")}[
+                    case["address"]
+                ]
+                with _fake_machine(case["construction"], case["late"], node=node) as machine:
+                    client = self._make_client(hwid_override="seat-7" if case["override"] else None)
+                    self.assertEqual(machine.warnings(), [], "nothing is written at construction")
+                    self.assertEqual(client._hwid_report_fields(), case["fields"])
+                    self.assertEqual(client.get_hwid_source(), expect["source"])
+                    reads = [name for name in ("construction", "late") if case[name] is not None]
+                    self.assertEqual(machine.calls, reads)
+                    self.assertEqual(len(machine.warnings()), expect["warnings"])
+                    # Every value is one of the fixed words.
+                    words = set(
+                        report["sources"] + report["reads"] + report["fallbackReasons"] + report["fallbackAddresses"]
+                    )
+                    self.assertLessEqual(set(client._hwid_report_fields().values()), words)
+                if expect.get("reason"):
+                    reasons_seen.add(expect["reason"])
+        self.assertEqual(reasons_seen, set(report["fallbackReasons"]))
+
+    def test_the_report_refuses_a_word_outside_the_fixed_lists(self) -> None:
+        for args, name in (
+            (("guess",), "source"),
+            ((None,), "source"),
+            (("unavailable",), "source"),
+            (("machine-id", "second"), "read"),
+            (("machine-id",), "read"),
+            (("legacy", None, "C:\\Users\\name", "found"), "reason"),
+            (("legacy", None, "timeout", "aa:bb:cc:dd:ee:ff"), "address"),
+            (("legacy", None, "timeout"), "address"),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(ValueError, f"{name} is not a word of the HWID report"):
+                    authforge._hwid_report_fields(*args)
+
+    def test_a_reason_the_reader_did_not_classify_is_reported_as_error(self) -> None:
+        # A reader that names no reason, or a word outside the list (a test
+        # double, a later platform): the report still carries a fixed word.
+        for late in ({"result": "C:\\Users\\name"}, {"result": ""}):
+            with self.subTest(late=late), _fake_machine({"result": "timeout"}, late):
+                self.assertEqual(self._make_client()._hwid_report_fields()["hwidFallbackReason"], "error")
+        with patch.object(authforge, "_read_os_machine_id", return_value=None), patch.object(
+            authforge.uuid, "getnode", return_value=_REAL_NODE
+        ), patch.object(AuthForgeClient, "_safe_disk_serial", return_value="d"), patch(
+            "authforge.sys.stderr", io.StringIO()
+        ):
+            self.assertEqual(self._make_client()._hwid_report_fields()["hwidFallbackReason"], "error")
+
+    # The readers --------------------------------------------------------------
+
+    def test_ioreg_reports_which_attempt_gave_the_id_and_why_the_last_one_failed(self) -> None:
+        output, machine_id = self._ioreg_case()
+        ok = subprocess.CompletedProcess(["/usr/sbin/ioreg"], 0, output, "")
+        timed_out = subprocess.TimeoutExpired(["/usr/sbin/ioreg"], 2)
+        for label, runs, late, want_id, want_outcome, want_timeouts in (
+            ("first run", [ok], False, machine_id, {"attempt": 1}, [2]),
+            ("second run", [timed_out, ok], False, machine_id, {"attempt": 2}, [2, 5]),
+            ("late read", [ok], True, machine_id, {"attempt": 1}, [5]),
+            ("times out twice", [timed_out, timed_out], False, None, {"code": "timeout"}, [2, 5]),
+            ("late read times out: one run", [timed_out], True, None, {"code": "timeout"}, [5]),
+            ("cannot start", [OSError(2, "No such file")], True, None, {"code": "not-started"}, [5]),
+            (
+                "exits with an error",
+                [subprocess.CompletedProcess(["/usr/sbin/ioreg"], 1, "", "")],
+                True,
+                None,
+                {"code": "failed"},
+                [5],
+            ),
+            (
+                "prints no uuid",
+                [subprocess.CompletedProcess(["/usr/sbin/ioreg"], 0, "nothing\n", "")],
+                True,
+                None,
+                {"code": "no-id"},
+                [5],
+            ),
+            (
+                "the reason is the last attempt's",
+                [timed_out, subprocess.CompletedProcess(["/usr/sbin/ioreg"], 1, "", "")],
+                False,
+                None,
+                {"code": "failed"},
+                [2, 5],
+            ),
+        ):
+            with self.subTest(case=label):
+                outcome: dict = {}
+                with patch.object(authforge.subprocess, "run", side_effect=runs) as run:
+                    got = authforge._read_macos_platform_uuid([], late=late, outcome=outcome)
+                self.assertEqual(got, want_id)
+                self.assertEqual({k: v for k, v in outcome.items() if k in want_outcome}, want_outcome)
+                if want_id is not None:
+                    self.assertEqual(outcome.get("attempt"), want_outcome["attempt"])
+                self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], want_timeouts)
+
+    def test_linux_reports_a_missing_file_and_a_bad_file_apart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "machine-id")
+            empty = Path(tmp) / "empty"
+            empty.write_text("uninitialized\n", encoding="utf-8")
+            good = Path(tmp) / "good"
+            good.write_text("3f2504e04f8911d39a0c0305e82c3301\n", encoding="utf-8")
+            for paths, want_id, want in (
+                ((missing, missing + "-2"), None, {"code": "no-file"}),
+                ((missing, str(empty)), None, {"code": "bad-file"}),
+                ((str(empty), missing), None, {"code": "bad-file"}),
+                ((missing, str(good)), "3f2504e04f8911d39a0c0305e82c3301", {"attempt": 1}),
+            ):
+                with self.subTest(paths=paths):
+                    outcome: dict = {}
+                    with patch.object(authforge, "_LINUX_MACHINE_ID_PATHS", paths):
+                        self.assertEqual(authforge._read_linux_machine_id([], outcome=outcome), want_id)
+                    self.assertEqual(outcome, want)
+
+    @unittest.skipUnless(sys.platform == "win32", "the registry reader runs on Windows only")
+    def test_windows_reports_a_registry_error_and_a_bad_value_apart(self) -> None:
+        import winreg
+
+        for label, patches, want in (
+            ("the key cannot be opened", {"OpenKey": OSError(5, "Access is denied")}, {"code": "registry"}),
+            ("the value is not a string", {"QueryValueEx": (7, winreg.REG_DWORD)}, {"code": "registry"}),
+            ("the value is no id", {"QueryValueEx": ("", winreg.REG_SZ)}, {"code": "no-id"}),
+            (
+                "the value is all zeros",
+                {"QueryValueEx": ("00000000-0000-0000-0000-000000000000", winreg.REG_SZ)},
+                {"code": "no-id"},
+            ),
+            ("the value is an id", {"QueryValueEx": (_MACHINE_ID.upper(), winreg.REG_SZ)}, {"attempt": 1}),
+        ):
+            with self.subTest(case=label), contextlib.ExitStack() as stack:
+                for name, result in patches.items():
+                    kwargs = {"side_effect": result} if isinstance(result, BaseException) else {"return_value": result}
+                    stack.enter_context(patch.object(winreg, name, **kwargs))
+                outcome: dict = {}
+                got = authforge._read_windows_machine_guid([], outcome=outcome)
+                self.assertEqual(outcome, want)
+                self.assertEqual(got, _MACHINE_ID if "attempt" in want else None)
 
     def _ioreg_case(self):
         case = next(c for c in self.vectors["ioreg"] if c["expect"])
@@ -2048,6 +2462,8 @@ class HwidV2Tests(unittest.TestCase):
         """Reinstall safety (P1-23): a reinstalled app is a fresh process, possibly
         from a new install folder and started from another working directory. It
         must send the same HWID, or the reinstall takes a second seat."""
+        if _NO_DEVICE_ID:
+            self.skipTest("this machine has no usable device ID: a client without hwid_override is refused")
         first = self._make_client(app_id="reinstall-app")
         second = self._make_client(app_id="reinstall-app")
         self.assertEqual(second.get_hwid(), first.get_hwid())
@@ -3113,6 +3529,7 @@ class KillSwitchTests(_FakeServerTestCase):
                         "licenseKey": request["licenseKey"],
                         "hwid": request["hwid"],
                         "nonce": nonce,
+                        "hwidSource": "override",
                     },
                 )
                 accepted = case["shouldAccept"] and "nonce" in request
@@ -4893,6 +5310,9 @@ class AppSecretOptionalTests(_FakeServerTestCase):
     HEARTBEAT = ["appId", "sessionToken", "nonce", "hwid"]
     # A renewal also shows the session it renews (3.2.0), after the nonce.
     RENEWED = ["sessionToken"]
+    # Where the HWID came from (3.3.0), after every other field. These
+    # clients use the override, which reports the source alone.
+    REPORT = ["hwidSource"]
     PATHS = [
         "/auth/validate",
         "/auth/validate",
@@ -4968,8 +5388,8 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                 for body in bodies:
                     self.assertNotIn("appSecret", body)
                 for body in (login, validate, activate):
-                    self.assertEqual(list(body), self.KEY_ONLY)
-                self.assertEqual(list(renew), self.KEY_ONLY + self.RENEWED)
+                    self.assertEqual(list(body), self.KEY_ONLY + self.REPORT)
+                self.assertEqual(list(renew), self.KEY_ONLY + self.RENEWED + self.REPORT)
                 self.assertEqual(renew["sessionToken"], heartbeat["sessionToken"])
                 self.assertEqual(list(self_ban), self.KEY_ONLY + self.SELF_BAN_FLAGS)
                 self.assertEqual(list(heartbeat), self.HEARTBEAT)
@@ -4988,8 +5408,10 @@ class AppSecretOptionalTests(_FakeServerTestCase):
             self.assertEqual(body["appSecret"], "app-secret")
         # The keys, in the order they have always had.
         for body in (login, validate, activate):
-            self.assertEqual(list(body), self.WITH_SECRET)
-        self.assertEqual(list(renew), self.WITH_SECRET + self.RENEWED)
+            self.assertEqual(list(body), self.WITH_SECRET + self.REPORT)
+        self.assertEqual(list(renew), self.WITH_SECRET + self.RENEWED + self.REPORT)
+        for body in (login, validate, renew, activate):
+            self.assertEqual(body["hwidSource"], "override")
         self.assertEqual(renew["sessionToken"], heartbeat["sessionToken"])
         self.assertEqual(list(self_ban), self.WITH_SECRET + self.SELF_BAN_FLAGS)
         # A check-in never carried the secret.
@@ -5007,11 +5429,11 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                 )
                 for body in (login, validate, renew):
                     own = self.RENEWED if body is renew else []
-                    self.assertEqual(list(body), keys + own + ["ttlSeconds"])
+                    self.assertEqual(list(body), keys + own + ["ttlSeconds"] + self.REPORT)
                     self.assertEqual(body["ttlSeconds"], 7200)
-                self.assertEqual(list(activate), keys)
+                self.assertEqual(list(activate), keys + self.REPORT)
 
-    def test_the_app_version_is_the_last_field_of_the_calls_that_carry_it(self) -> None:
+    def test_the_app_version_follows_the_3_1_fields_and_only_the_hwid_report_follows_it(self) -> None:
         for ttl in (None, 7200):
             with self.subTest(ttl_seconds=ttl):
                 login, validate, heartbeat, renew, self_ban, activate = self._run_the_calls(
@@ -5022,8 +5444,8 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                 extra = ["ttlSeconds"] if ttl else []
                 for body in (login, validate, renew):
                     own = self.RENEWED if body is renew else []
-                    self.assertEqual(list(body), self.WITH_SECRET + own + extra + ["appVersion"])
-                self.assertEqual(list(activate), self.WITH_SECRET + ["appVersion"])
+                    self.assertEqual(list(body), self.WITH_SECRET + own + extra + ["appVersion"] + self.REPORT)
+                self.assertEqual(list(activate), self.WITH_SECRET + ["appVersion"] + self.REPORT)
                 # A check-in and a self-ban do not carry it.
                 self.assertEqual(list(heartbeat), self.HEARTBEAT)
                 self.assertEqual(list(self_ban), self.WITH_SECRET + self.SELF_BAN_FLAGS)
@@ -5136,6 +5558,47 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                 self.assertFalse(client.is_authenticated())
                 self.assertEqual(self.server.scripted["/auth/validate"], [])
 
+    def test_the_hwid_report_goes_with_the_four_calls_and_never_with_a_check_in_or_a_self_ban(self) -> None:
+        for label, machine, fields in (
+            ("first read", dict(construction=_READ_OK), {"hwidSource": "machine-id", "hwidRead": "first"}),
+            (
+                "retry at construction",
+                dict(construction={"result": "id", "attempt": 2}),
+                {"hwidSource": "machine-id", "hwidRead": "retry"},
+            ),
+            (
+                "late read",
+                dict(construction={"result": "timeout"}, late=_READ_OK),
+                {"hwidSource": "machine-id", "hwidRead": "late"},
+            ),
+            (
+                "fallback",
+                dict(construction={"result": "no-file"}, late={"result": "bad-file"}),
+                {"hwidSource": "legacy", "hwidFallbackReason": "bad-file", "hwidFallbackAddress": "found"},
+            ),
+            (
+                "fallback without an address",
+                dict(construction={"result": "registry"}, late={"result": "registry"}, node=0),
+                {"hwidSource": "legacy", "hwidFallbackReason": "registry", "hwidFallbackAddress": "none"},
+            ),
+        ):
+            with self.subTest(case=label), _fake_machine(**machine):
+                bodies = self._run_the_calls(hwid_override=None, ttl_seconds=7200, app_version="1.2.3")
+                login, validate, heartbeat, renew, self_ban, activate = bodies
+
+                def report(body: dict) -> dict:
+                    return {k: v for k, v in body.items() if k.startswith("hwid") and k != "hwid"}
+
+                for body in (login, validate, renew, activate):
+                    self.assertEqual(report(body), fields)
+                    # After every field 3.2.0 sent.
+                    self.assertEqual(list(body)[-len(fields) :], list(fields))
+                    self.assertEqual(list(body)[-len(fields) - 1], "appVersion")
+                for body in (heartbeat, self_ban):
+                    self.assertEqual(report(body), {})
+                # One client, one HWID, on every call.
+                self.assertEqual({body["hwid"] for body in bodies}, {login["hwid"]})
+
     def test_default_mode_a_renewal_answered_app_secret_required_ends_the_session(self) -> None:
         client = self._client(app_secret=None)
         self.assertTrue(client.login(self.LICENSE_KEY))
@@ -5144,7 +5607,7 @@ class AppSecretOptionalTests(_FakeServerTestCase):
         self._refuse("/auth/renew")
         self.assertFalse(client._heartbeat_tick())
         self.assertEqual(self.server.paths(), ["/auth/validate", "/auth/renew"])
-        self.assertEqual(list(self.server.bodies()[1]), self.KEY_ONLY + self.RENEWED)
+        self.assertEqual(list(self.server.bodies()[1]), self.KEY_ONLY + self.RENEWED + self.REPORT)
         self.assertEqual(self._codes(), [("heartbeat_failed", "app_secret_required")])
         exc = self.failures[0][1]
         self.assertIs(type(exc), authforge.AuthForgeError)
@@ -5219,6 +5682,238 @@ class AppSecretOptionalTests(_FakeServerTestCase):
                 self.assertEqual(
                     client.validate_license(self.LICENSE_KEY), {"valid": False, "code": code, "error": code}
                 )
+
+
+class HwidOverrideRequiredTests(_FakeServerTestCase):
+    """A machine whose OS machine id cannot be read and that has no network
+    address: ``uuid.getnode()`` returns a random number, so the legacy
+    fingerprint would be new in every process. The client has no HWID then,
+    and every call that needs one fails with ``hwid_override_required``
+    before anything is sent or written."""
+
+    WHY = (
+        "the OS machine id could not be read (late read: no-file) and no network address was found, "
+        "so the fallback fingerprint would be a new random value on every start"
+    )
+    MESSAGE = (
+        f"hwid_override_required: this machine has no usable device ID: {WHY}. "
+        "Set hwid_override to an identifier you control. "
+        "See https://docs.authforge.cc/features/hwid-override"
+    )
+    WARNING = (
+        f"AuthForge: this machine has no usable device ID ({WHY}); set hwid_override. "
+        "See https://docs.authforge.cc/features/hwid-override"
+    )
+    UNREADABLE = {"result": "no-file"}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cases = {c["name"]: c for c in _load_offline_vectors()["cases"]}
+        cls.bound = cases["good_lifetime"]
+        cls.unbound = cases["good_any_machine"]
+        cls.tampered = cases["bad_signature_tampered_body"]
+
+    def _machine(self, node=_RANDOM_NODE, late=None) -> _FakeMachine:
+        """The pretend machine for the rest of the test."""
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        return stack.enter_context(_fake_machine(self.UNREADABLE, late or self.UNREADABLE, node=node))
+
+    def _file_client(self, **overrides) -> AuthForgeClient:
+        return self._make_client(
+            app_id=self.bound["appId"], app_secret=None, public_key=self.bound["publicKey"], **overrides
+        )
+
+    def _assert_required(self, exc: BaseException) -> None:
+        self.assertIs(type(exc), authforge.AuthForgeError)
+        self.assertEqual(exc.code, "hwid_override_required")
+        self.assertEqual(str(exc), self.MESSAGE)
+        self.assertTrue(exc.fatal)
+        self.assertFalse(exc.transient)
+
+    def test_the_code_is_definitive(self) -> None:
+        self.assertIn("hwid_override_required", authforge.DEFINITIVE_ERROR_CODES)
+        self.assertFalse(authforge.is_transient_error("hwid_override_required"))
+        self.assertNotIn("hwid_override_required", authforge.KNOWN_SERVER_ERRORS)
+
+    def test_nothing_is_decided_at_construction(self) -> None:
+        machine = self._machine()
+        client = self._make_client()
+        self.assertEqual(machine.calls, ["construction"])
+        self.assertEqual(machine.warnings(), [])
+        machine.getnode.assert_not_called()
+        self.assertEqual(client.get_hwid_source(), "unavailable")
+        self.assertEqual(client.get_hwid(), "")
+        self.assertEqual(client.get_hwid_source(), "unavailable")
+        self.assertEqual(machine.calls, ["construction", "late"])
+        # One line, once, at the first use.
+        self.assertEqual(machine.warnings(), [self.WARNING])
+        self.assertEqual(self.server.paths(), [])
+
+    def test_login_fails_with_the_code_and_sends_nothing(self) -> None:
+        machine = self._machine()
+        client = self._make_client()
+        self.assertIs(client.login(self.LICENSE_KEY), False)
+        self.assertFalse(client.is_authenticated())
+        self.assertEqual([reason for reason, _ in self.failures], ["login_failed"])
+        self._assert_required(self.failures[0][1])
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("login_failed", "hwid_override_required"))
+        self._assert_required(last["error"])
+        # A second login is the same answer, with no further read or line.
+        self.assertIs(client.login(self.LICENSE_KEY), False)
+        self.assertEqual(machine.calls, ["construction", "late"])
+        self.assertEqual(machine.warnings(), [self.WARNING])
+        self.assertEqual(self.server.paths(), [])
+
+    def test_validate_license_returns_the_code_and_sends_nothing(self) -> None:
+        self._machine()
+        client = self._make_client()
+        self.assertEqual(
+            client.validate_license(self.LICENSE_KEY),
+            {"valid": False, "code": "hwid_override_required", "error": self.MESSAGE},
+        )
+        # validate_license() never reports through on_failure.
+        self.assertEqual(self.failures, [])
+        self.assertIsNone(client.get_last_failure())
+        self.assertEqual(self.server.paths(), [])
+
+    def test_the_calls_that_raise_do_so_before_any_request_or_file(self) -> None:
+        self._machine()
+        client = self._make_client()
+        with tempfile.TemporaryDirectory() as tmp:
+            license_path = Path(tmp) / "license.authforge"
+            request_path = Path(tmp) / "request.authforge-request"
+            for label, call in (
+                ("activate_offline", lambda: client.activate_offline(self.LICENSE_KEY, str(license_path))),
+                ("self_ban", lambda: client.self_ban(license_key=self.LICENSE_KEY)),
+                ("self_ban with a session token", lambda: client.self_ban(session_token="some-session")),
+                ("create_activation_request", lambda: client.create_activation_request()),
+                ("write_activation_request", lambda: client.write_activation_request(str(request_path))),
+            ):
+                with self.subTest(call=label):
+                    with self.assertRaises(authforge.AuthForgeError) as ctx:
+                        call()
+                    self._assert_required(ctx.exception)
+            self.assertEqual(os.listdir(tmp), [])
+        # None of them is a login failure.
+        self.assertEqual(self.failures, [])
+        self.assertEqual(self.server.paths(), [])
+
+    def test_a_file_for_any_machine_still_works_and_a_bound_file_asks_for_the_override(self) -> None:
+        self._machine()
+        now = _iso(self.unbound["now"])
+        client = self._file_client()
+        # verify_license_file: with no HWID of its own, an unbound file is
+        # fine and a bound one is for another machine, as it always was for
+        # a machine that is not in the file's list.
+        self.assertTrue(client.verify_license_file(self.unbound["file"], now=now)["ok"])
+        self.assertEqual(
+            client.verify_license_file(self.bound["file"], now=now), {"ok": False, "error": "hwid_mismatch"}
+        )
+        self.assertEqual(self.failures, [])
+
+        # login_from_file: a bound file fails with the code that says what to change.
+        self.assertIs(client.login_from_file(self.bound["file"]), False)
+        self.assertEqual([reason for reason, _ in self.failures], ["offline_login_failed"])
+        self._assert_required(self.failures[0][1])
+        last = client.get_last_failure()
+        self.assertEqual((last["reason"], last["code"]), ("offline_login_failed", "hwid_override_required"))
+        self.assertFalse(client.is_authenticated())
+
+        # Any other reason stays what it was.
+        self.failures.clear()
+        self.assertIs(client.login_from_file(self.tampered["file"]), False)
+        self.assertEqual(client.get_last_failure()["code"], "bad_signature")
+        self.assertNotIsInstance(self.failures[0][1], authforge.AuthForgeError)
+
+        # An unbound file logs in as before.
+        self.failures.clear()
+        with patch("authforge.time.time", return_value=now.timestamp()):
+            self.assertIs(client.login_from_file(self.unbound["file"]), True)
+        self.assertEqual(self.failures, [])
+        self.assertTrue(client.is_authenticated())
+        self.assertEqual(client.get_session_kind(), "offline")
+        self.assertEqual(client.get_hwid(), "")
+        # As for every offline session, self_ban() without a credential of
+        # its own does not phone home.
+        with self.assertRaisesRegex(ValueError, "^offline_session$"):
+            client.self_ban()
+        self.assertEqual(self.server.paths(), [])
+
+    def test_only_a_random_node_is_refused(self) -> None:
+        # Both sides of the rule's edge: the multicast bit of the first byte.
+        for node, source, address in (
+            (_RANDOM_NODE, "unavailable", None),
+            (1 << 40, "unavailable", None),
+            ((1 << 48) - 1, "unavailable", None),
+            (0x03_00_00_00_00_01, "unavailable", None),
+            # A hardware address, a locally administered one (a container's
+            # or a VM's), and the highest address without the bit.
+            (_REAL_NODE, "legacy", "found"),
+            (0x02_42_AC_11_00_02, "legacy", "found"),
+            ((1 << 48) - 1 - (1 << 40), "legacy", "found"),
+            (1, "legacy", "found"),
+            # No address at all is a fixed input, not a random one.
+            (0, "legacy", "none"),
+            (OSError("no node"), "legacy", "none"),
+        ):
+            with self.subTest(node=node if isinstance(node, BaseException) else f"{node:012x}"):
+                with _fake_machine(self.UNREADABLE, self.UNREADABLE, node=node) as machine:
+                    client = self._make_client()
+                    self.assertEqual(client.get_hwid_source(), source)
+                    if source == "unavailable":
+                        self.assertEqual(client.get_hwid(), "")
+                        self.assertEqual(machine.warnings(), [self.WARNING])
+                        with self.assertRaises(authforge.AuthForgeError):
+                            client._hwid_report_fields()
+                    else:
+                        mac = "mac-unavailable" if isinstance(node, BaseException) else f"{node:012x}"
+                        self.assertEqual(client.get_hwid(), _legacy_hwid("app-id", mac))
+                        self.assertEqual(client._hwid_report_fields()["hwidFallbackAddress"], address)
+                        self.assertEqual(machine.warnings(), [_fallback_warning("late read: no-file")])
+                        self.assertTrue(client.login(self.LICENSE_KEY))
+                        client.logout()
+        # What CPython itself returns without an address has the bit set.
+        if hasattr(authforge.uuid, "_random_getnode"):
+            for _ in range(64):
+                mac = f"{authforge.uuid._random_getnode():012x}"
+                self.assertTrue(AuthForgeClient._is_random_node(mac), mac)
+        self.assertFalse(AuthForgeClient._is_random_node("mac-unavailable"))
+
+    def test_a_readable_machine_id_or_an_override_is_never_refused(self) -> None:
+        no_node = AssertionError("the network address is not looked at")
+        # The late read works: the machine id is the HWID.
+        with _fake_machine(self.UNREADABLE, _READ_OK, node=no_node) as machine:
+            client = self._make_client()
+            self.assertTrue(client.login(self.LICENSE_KEY))
+            client.logout()
+            self.assertEqual(client.get_hwid_source(), "machine-id")
+            self.assertEqual(machine.warnings(), [])
+        # An override: nothing is read at all.
+        with _fake_machine(None, None, node=no_node) as machine:
+            client = self._make_client(hwid_override="seat-7")
+            self.assertTrue(client.login(self.LICENSE_KEY))
+            client.logout()
+            self.assertEqual(client.get_hwid(), "seat-7")
+            self.assertEqual(machine.calls, [])
+            self.assertEqual(machine.warnings(), [])
+        bodies = self.server.bodies()
+        self.assertEqual(
+            [(b["hwidSource"], b.get("hwidRead")) for b in bodies], [("machine-id", "late"), ("override", None)]
+        )
+
+    def test_exit_on_failure_still_ends_the_process_for_a_failed_login_only(self) -> None:
+        self._machine()
+        client = self._make_client(exit_on_failure=True, on_failure=None)
+        with patch("authforge.os._exit", side_effect=SystemExit(1)) as leave:
+            self.assertEqual(client.validate_license(self.LICENSE_KEY)["code"], "hwid_override_required")
+            with self.assertRaises(authforge.AuthForgeError):
+                client.create_activation_request()
+            leave.assert_not_called()
+            with self.assertRaises(SystemExit):
+                client.login(self.LICENSE_KEY)
+            leave.assert_called_once_with(1)
 
 
 def _direct_to_local_servers(test: unittest.TestCase) -> None:
@@ -5486,7 +6181,7 @@ class SessionScenarioTests(unittest.TestCase):
         }
         client = MagicMock()
         client.is_authenticated.return_value = False
-        state = {"hwid": None, "nonces": set()}
+        state = {"hwid": None, "hwidSource": None, "nonces": set()}
 
         def problems_for(raw: str) -> list:
             server = MagicMock()
@@ -5530,7 +6225,7 @@ class SessionScenarioTests(unittest.TestCase):
         server.requests = []
         client = MagicMock()
         client.is_authenticated.return_value = False
-        state = {"hwid": None, "nonces": set()}
+        state = {"hwid": None, "hwidSource": None, "nonces": set()}
         with_text = authforge.AuthForgeError("kill_switch", f"kill_switch: {text}", kill_switch_message=text)
         without = authforge.AuthForgeError("kill_switch")
 
@@ -5583,7 +6278,7 @@ class SessionScenarioTests(unittest.TestCase):
         client._monotonic_clock = lambda: clocks["monotonic"]
         client._start_heartbeat_once = lambda: None  # the timer never fires; ticks run by hand
 
-        state = {"hwid": None, "nonces": set()}
+        state = {"hwid": None, "hwidSource": None, "nonces": set()}
         for number, step in enumerate(scenario["steps"], start=1):
             advance = step["advance"]
             clocks["wall"] += advance["wall"]
@@ -5624,6 +6319,8 @@ class SessionScenarioTests(unittest.TestCase):
         for index, ((path, body, token_before), wanted) in enumerate(zip(requests, expected_requests)):
             if state["hwid"] is None:
                 state["hwid"] = body.get("hwid")
+            if state["hwidSource"] is None:
+                state["hwidSource"] = body.get("hwidSource")
             for name, spec in wanted["fields"].items():
                 if name not in body:
                     problems.append(f"request {index + 1} {path}: no {name}")
@@ -5631,6 +6328,10 @@ class SessionScenarioTests(unittest.TestCase):
                 value = body[name]
                 if spec == "$nonce":
                     ok = isinstance(value, str) and 8 <= len(value) <= 128 and value not in state["nonces"]
+                elif spec == "$hwidSource":
+                    # One of the three words, and the same in every request
+                    # of the scenario that carries it.
+                    ok = value in ("machine-id", "legacy", "override") and value == state["hwidSource"]
                 else:
                     target = {
                         "$appId": app["appId"],

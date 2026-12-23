@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **A slow start no longer gives a computer a second HWID.** When the OS machine id could not be read at construction (on macOS `ioreg` did not answer in time, for example at logon; on Linux the file was not there yet), the SDK fell back to the legacy fingerprint at once, and the license server saw a second device: a license with one seat answered `hwid_mismatch`, and one with free seats lost a seat. The client now decides nothing at construction in that case. The first call that needs the HWID (`login()`, `validate_license()`, `get_hwid()`, `get_hwid_source()`, `create_activation_request()`, a license file check, `activate_offline()`, `self_ban()`) reads the machine id once more (on macOS one `ioreg` run of up to 5 s) and uses it when that read works. Only when it fails too does the SDK fall back, and the warning on stderr is written then, not at construction. A client whose first read works behaves as before, and a HWID never changes during the life of a client.
+- The legacy fingerprint itself is unchanged: a machine that was on it, and has a network address, stays on the same HWID.
+
+### Changed
+
+- **A machine without any usable device ID is refused with `hwid_override_required`. Check this when upgrading if your app runs in containers without a network.** When the OS machine id cannot be read and the machine has no network address either, `uuid.getnode()` returns a random number, so the legacy fingerprint was a new HWID in every process: every start took another seat or was refused with `hwid_mismatch`, and on a license without a device limit every start was recorded as a new device. The typical case is a container started without a network (`docker run --network none`) from an image without `/etc/machine-id`. The SDK no longer sends such an ID. `get_hwid()` returns `""`, `get_hwid_source()` returns the new value `"unavailable"`, one line on stderr says why, and the calls that need the HWID fail before anything is sent or written: `login()` returns `False` with the code `hwid_override_required` in `get_last_failure()`, `validate_license()` returns `{"valid": False, "code": "hwid_override_required", ...}`, and `activate_offline()`, `self_ban()`, `create_activation_request()` and `write_activation_request()` raise `AuthForgeError` with that code. `login_from_file()` still accepts a file made for any machine; a file bound to devices fails with `offline_login_failed` and that code. Pass `hwid_override` with an identifier you control (a container or instance name, a seat ID from your configuration); the error's message says so.
+- Who this stops: an app without `hwid_override` on a machine with no readable OS machine id and no network address. That includes such a machine on a license without a device limit, where every start logged in and was recorded as a new device, and on a license with seats to spare, where every start took one more until none was left. `login_from_file()` with a file made for any machine keeps working there. A machine with a network address, a machine whose OS id can be read, and every client that passes `hwid_override` are not affected.
+- `hwid_override_required` is a definitive code (`DEFINITIVE_ERROR_CODES`, `exc.fatal`). It is an SDK code: the server never sends it.
+
+### Added
+
+- **The SDK reports where the HWID came from.** `login()`, `validate_license()`, a renewal and `activate_offline()` send `hwidSource` (`machine-id`, `legacy`, `override`) and, with it, `hwidRead` (`first`, `retry`, `late`: which read gave the machine id) or `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back, as one word of a fixed list, and whether the fingerprint has a network address). The values are fixed words: no text, path or address. AuthForge records them in the app's auth log, the dashboard marks a device that is on a fallback ID, and nothing is decided from them. A check-in and `self_ban()` do not send them. An older AuthForge backend ignores the fields.
+- The shared vectors cover it: `hwid_vectors.json` is version 3 with a `report` section, a check-in in `session_scenario_vectors.json` must not carry the report, and the request of `self_serve_activation_vectors.json` carries `hwidSource`.
+
 ## 3.2.0
 
 ### Added

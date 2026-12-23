@@ -777,6 +777,10 @@ DEFINITIVE_ERROR_CODES = frozenset(
         "offline_activation_limit_reached",
         # SDK code: activate_offline() got a file that failed local verification.
         "offline_file_rejected",
+        # SDK code: the OS machine id cannot be read and the fallback
+        # fingerprint would be a new random value on every start. Final until
+        # the app passes hwid_override; no request is sent.
+        "hwid_override_required",
     }
 )
 
@@ -961,8 +965,29 @@ HWID_V2_PREFIX = "authforge-hwid-v2|"
 _MACHINE_ID_COMMAND_TIMEOUT = 2
 # The deadline of the one retry of a failed ioreg run (macOS).
 _MACHINE_ID_RETRY_TIMEOUT = 5
-# Where the HWID in use comes from (get_hwid_source()).
-HwidSource = Literal["machine-id", "legacy", "override"]
+# Where the HWID in use comes from (get_hwid_source()). "unavailable": the
+# machine has no usable device ID (see _settle_hwid()).
+HwidSource = Literal["machine-id", "legacy", "override", "unavailable"]
+# What a request says about the HWID it carries (hwid_vectors.json, "report").
+# Fixed words only: the server records them and decides nothing from them.
+_HWID_REPORT_SOURCES = ("machine-id", "legacy", "override")
+_HWID_READS = ("first", "retry", "late")
+_HWID_FALLBACK_REASONS = (
+    "no-source",
+    "no-file",
+    "bad-file",
+    "not-started",
+    "timeout",
+    "failed",
+    "no-id",
+    "registry",
+    "error",
+)
+_HWID_FALLBACK_ADDRESSES = ("found", "none")
+# uuid.getnode() sets this bit (the multicast bit, which no hardware address
+# has) in the random number it returns when it found no network address.
+_RANDOM_NODE_BIT = 1 << 40
+_HWID_OVERRIDE_DOCS_URL = "https://docs.authforge.cc/features/hwid-override"
 _LINUX_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 _MACHINE_ID_RE = re.compile(r"[0-9a-f-]+")
 _ALL_ZERO_MACHINE_ID_RE = re.compile(r"[0-]+")
@@ -974,6 +999,51 @@ def hwid_from_machine_id(app_id: str, machine_id: str) -> str:
     """Derive the HWID from an already-normalized machine id (or a ``legacy:`` fallback id)."""
     material = f"{HWID_V2_PREFIX}{app_id}|{machine_id}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+class _HwidState(NamedTuple):
+    """A client's settled HWID: the value, where it came from and what a
+    request reports about it."""
+
+    hwid: str
+    source: str
+    # machine-id: which read gave the id ("first", "retry", "late").
+    read: Optional[str] = None
+    # legacy: why the late read failed, and whether the fingerprint has a
+    # network address (words of the report).
+    reason: Optional[str] = None
+    address: Optional[str] = None
+    # unavailable: the message of the hwid_override_required error.
+    error: Optional[str] = None
+
+
+def _hwid_report_fields(
+    source: str,
+    read: Optional[str] = None,
+    reason: Optional[str] = None,
+    address: Optional[str] = None,
+) -> Dict[str, str]:
+    """The request fields that say where an HWID came from: ``hwidSource``,
+    and with it ``hwidRead`` (which read gave the machine id) or
+    ``hwidFallbackReason`` and ``hwidFallbackAddress`` (why the SDK fell back
+    to the legacy fingerprint, and whether that has a network address). A
+    word outside the fixed lists is an error, never a field."""
+
+    def word(allowed: Tuple[str, ...], value: Optional[str], name: str) -> str:
+        if not isinstance(value, str) or value not in allowed:
+            raise ValueError(f"{name} is not a word of the HWID report")
+        return value
+
+    source = word(_HWID_REPORT_SOURCES, source, "source")
+    if source == "machine-id":
+        return {"hwidSource": source, "hwidRead": word(_HWID_READS, read, "read")}
+    if source == "legacy":
+        return {
+            "hwidSource": source,
+            "hwidFallbackReason": word(_HWID_FALLBACK_REASONS, reason, "reason"),
+            "hwidFallbackAddress": word(_HWID_FALLBACK_ADDRESSES, address, "address"),
+        }
+    return {"hwidSource": source}
 
 
 def normalize_machine_id(raw: Optional[str]) -> Optional[str]:
@@ -1011,28 +1081,47 @@ def parse_reg_query_machine_guid(output: Optional[str]) -> Optional[str]:
     return None
 
 
-def _read_os_machine_id(reasons: Optional[List[str]] = None) -> Optional[str]:
+def _read_os_machine_id(
+    reasons: Optional[List[str]] = None,
+    *,
+    late: bool = False,
+    outcome: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
     """The normalized OS machine id, or ``None``. Never raises.
 
     Without an id, the reasons it could not be read are appended to
     ``reasons`` (the client names them in its fallback warning).
+
+    ``late`` is the read at the first use of the HWID, after the read at
+    construction failed: a command (ioreg) runs once, with the longer
+    deadline. ``outcome``, when given, receives ``attempt`` (2 when the second
+    run of a command gave the id, else 1) with an id, and without one
+    ``code``: the ``hwidFallbackReason`` word for why the last attempt failed.
     """
     found: List[str] = []
+    result: Dict[str, Any] = {}
     machine_id: Optional[str] = None
     try:
         if sys.platform == "darwin":
-            machine_id = _read_macos_platform_uuid(found)
+            machine_id = _read_macos_platform_uuid(found, late=late, outcome=result)
         elif sys.platform.startswith("linux"):
-            machine_id = _read_linux_machine_id(found)
+            machine_id = _read_linux_machine_id(found, outcome=result)
         elif sys.platform == "win32":
-            machine_id = _read_windows_machine_guid(found)
+            machine_id = _read_windows_machine_guid(found, outcome=result)
         else:
             found.append(f"no machine id source on {sys.platform}")
+            result["code"] = "no-source"
     except Exception as exc:  # fall through to the legacy fingerprint
         machine_id = None
         found.append(_describe_exception(exc))
+        result["code"] = "error"
     if machine_id is None and reasons is not None:
         reasons.extend(found or ["unknown"])
+    if outcome is not None:
+        if machine_id is None:
+            outcome["code"] = result.get("code", "error")
+        else:
+            outcome["attempt"] = result.get("attempt", 1)
     return machine_id
 
 
@@ -1041,11 +1130,23 @@ def _describe_exception(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
-def _read_macos_platform_uuid(reasons: List[str]) -> Optional[str]:
+def _read_macos_platform_uuid(
+    reasons: List[str],
+    *,
+    late: bool = False,
+    outcome: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
     # ioreg is a child process, which a loaded machine (a login, a security
     # scan) can be slow to start: a failed run is tried once more with a
-    # longer deadline before the client falls back to the legacy fingerprint.
-    for timeout in (_MACHINE_ID_COMMAND_TIMEOUT, _MACHINE_ID_RETRY_TIMEOUT):
+    # longer deadline. The late read (see _read_os_machine_id) is one run
+    # with the longer deadline.
+    outcome = outcome if outcome is not None else {}
+    timeouts = (
+        (_MACHINE_ID_RETRY_TIMEOUT,)
+        if late
+        else (_MACHINE_ID_COMMAND_TIMEOUT, _MACHINE_ID_RETRY_TIMEOUT)
+    )
+    for attempt, timeout in enumerate(timeouts, start=1):
         try:
             result = subprocess.run(
                 ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
@@ -1055,21 +1156,30 @@ def _read_macos_platform_uuid(reasons: List[str]) -> Optional[str]:
             )
         except subprocess.TimeoutExpired:
             reasons.append(f"ioreg timed out after {timeout} s")
+            outcome["code"] = "timeout"
             continue
         except OSError as exc:
             reasons.append(f"ioreg could not run: {_describe_exception(exc)}")
+            outcome["code"] = "not-started"
             continue
         if result.returncode != 0:
             reasons.append(f"ioreg exited with status {result.returncode}")
+            outcome["code"] = "failed"
             continue
         machine_id = normalize_machine_id(parse_ioreg_platform_uuid(result.stdout))
         if machine_id:
+            outcome["attempt"] = attempt
             return machine_id
         reasons.append("ioreg printed no usable IOPlatformUUID")
+        outcome["code"] = "no-id"
     return None
 
 
-def _read_linux_machine_id(reasons: List[str]) -> Optional[str]:
+def _read_linux_machine_id(
+    reasons: List[str], *, outcome: Optional[Dict[str, Any]] = None
+) -> Optional[str]:
+    outcome = outcome if outcome is not None else {}
+    code = "no-file"
     for path in _LINUX_MACHINE_ID_PATHS:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -1081,14 +1191,20 @@ def _read_linux_machine_id(reasons: List[str]) -> Optional[str]:
             reasons.append(f"{path}: {_describe_exception(exc)}")
             continue
         if machine_id:
+            outcome["attempt"] = 1
             return machine_id
         reasons.append(f"{path} holds no usable id")
+        code = "bad-file"
+    outcome["code"] = code
     return None
 
 
-def _read_windows_machine_guid(reasons: List[str]) -> Optional[str]:
+def _read_windows_machine_guid(
+    reasons: List[str], *, outcome: Optional[Dict[str, Any]] = None
+) -> Optional[str]:
     import winreg
 
+    outcome = outcome if outcome is not None else {}
     try:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,
@@ -1099,13 +1215,18 @@ def _read_windows_machine_guid(reasons: List[str]) -> Optional[str]:
             value, value_type = winreg.QueryValueEx(key, "MachineGuid")
     except OSError as exc:
         reasons.append(f"MachineGuid: {_describe_exception(exc)}")
+        outcome["code"] = "registry"
         return None
     if value_type != winreg.REG_SZ or not isinstance(value, str):
         reasons.append("MachineGuid is not a string value")
+        outcome["code"] = "registry"
         return None
     machine_id = normalize_machine_id(value)
     if not machine_id:
         reasons.append("MachineGuid holds no usable id")
+        outcome["code"] = "no-id"
+        return None
+    outcome["attempt"] = 1
     return machine_id
 
 
@@ -1288,17 +1409,36 @@ class AuthForgeClient:
         self._authenticated = False
         self._offline_license: Optional[Dict[str, Any]] = None
         self._last_failure: Optional[LastFailure] = None
-        self._hwid_source: HwidSource = "machine-id"
-        self._hwid = self._resolve_hwid(hwid_override)
+        # The HWID with its source, or None while it is pending: the machine
+        # id could not be read here, and the first use reads it once more
+        # before any fallback. See _settle_hwid().
+        self._hwid_settle_lock = threading.Lock()
+        self._hwid_state: Optional[_HwidState] = self._resolve_hwid(hwid_override)
         self._ed25519_public_keys: List[Ed25519PublicKey] = [
             self._load_public_key(k) for k in public_key_list
         ]
+
+    @property
+    def _hwid(self) -> str:
+        """The settled HWID. Reading it settles a pending one."""
+        return self._settle_hwid().hwid
+
+    @property
+    def _hwid_source(self) -> HwidSource:
+        """The settled HWID's source. Reading it settles a pending one."""
+        return self._settle_hwid().source  # type: ignore[return-value]
 
     def get_hwid(self) -> str:
         """The HWID this client sends to AuthForge (or ``hwid_override``).
 
         Customers on air-gapped machines report this value to the operator so
         an offline ``.authforge`` file can be bound to it.
+
+        When the OS machine id could not be read at construction, the first
+        call that needs the HWID (this one included) reads it once more,
+        which on macOS can take up to 5 s, before the SDK falls back to the
+        legacy fingerprint. The empty string when the machine has no usable
+        device ID (:meth:`get_hwid_source` is then ``"unavailable"``).
         """
         return self._hwid
 
@@ -1306,9 +1446,16 @@ class AuthForgeClient:
         """Where :meth:`get_hwid` comes from: ``"machine-id"`` (the OS machine
         id: Windows MachineGuid, macOS IOPlatformUUID, Linux /etc/machine-id),
         ``"override"`` (``hwid_override``) or ``"legacy"``: the pre-2.0
-        fingerprint, used only when the machine id could not be read, which
-        can change with hardware or network changes. The constructor writes
-        one line to stderr naming the reason when it falls back."""
+        fingerprint, used only when the machine id could not be read at
+        construction and again at the first use of the HWID, which can change
+        with hardware or network changes. One line on stderr then names the
+        reason.
+
+        ``"unavailable"``: the machine id could not be read and the machine
+        has no network address either, so the fingerprint would be a new
+        random value on every start. The client then has no HWID
+        (:meth:`get_hwid` is ``""``) and every call that needs one fails with
+        ``hwid_override_required`` until the app passes ``hwid_override``."""
         return self._hwid_source
 
     def create_activation_request(
@@ -1329,7 +1476,12 @@ class AuthForgeClient:
         :meth:`login` / :meth:`login_from_file` use. ``machine_name`` is omitted
         unless ``include_machine_name`` is true (hostnames are often a person's
         name).
+
+        Raises :class:`AuthForgeError` ``hwid_override_required`` on a machine
+        that has no usable device ID (see :meth:`get_hwid_source`): a request
+        without an HWID would be of no use to the operator.
         """
+        self._require_hwid()
         created = created_at if created_at else _utc_iso_ms()
         name: Optional[str] = None
         if include_machine_name:
@@ -1367,7 +1519,9 @@ class AuthForgeClient:
 
         Failures are reported through ``on_failure("offline_login_failed", exc)``
         and :meth:`get_last_failure` (code ``read_error`` for a file that
-        cannot be read, otherwise the verifier's code) and return ``False``;
+        cannot be read, ``hwid_override_required`` for a file bound to devices
+        on a machine that has no usable device ID, see :meth:`get_hwid_source`,
+        otherwise the verifier's code) and return ``False``;
         this never calls ``os._exit``, even with ``exit_on_failure`` - an
         unreadable file should not kill an air-gapped process without a
         chance to show the user why.
@@ -1379,7 +1533,13 @@ class AuthForgeClient:
             return False
         result = verify_license_file(text, self.app_id, self.public_keys, self._hwid)
         if not result["ok"]:
-            self._fail_soft("offline_login_failed", ValueError(result["error"]))
+            unusable = self._hwid_unusable_error()
+            if unusable is not None and result["error"] == "hwid_mismatch":
+                # A file bound to devices, on a machine that has no usable
+                # device ID: say what to change, not that the device differs.
+                self._fail_soft("offline_login_failed", unusable)
+            else:
+                self._fail_soft("offline_login_failed", ValueError(result["error"]))
             return False
         self._apply_offline_license(result)
         with self._lock:
@@ -1406,7 +1566,9 @@ class AuthForgeClient:
 
         Raises :class:`AuthForgeError` on any refusal: ``exc.code`` is the
         server code, ``offline_file_rejected`` (the message carries the
-        verifier's reason), ``file_write_failed`` or a network code. Never
+        verifier's reason), ``file_write_failed``, a network code, or
+        ``hwid_override_required`` (before any request) on a machine that has
+        no usable device ID. Never
         calls ``on_failure`` or ``os._exit``. On failure nothing is written to
         ``path`` and the client is not authenticated by this call; an existing
         session is kept. On success the session is replaced, as with
@@ -1415,6 +1577,7 @@ class AuthForgeClient:
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
         target = os.fspath(path) if path else None
+        self._require_hwid()
         body: Dict[str, Any] = {
             "appId": self.app_id,
             **self._app_secret_field(),
@@ -1422,6 +1585,7 @@ class AuthForgeClient:
             "hwid": self._hwid,
             "nonce": self._generate_nonce(),
             **self._app_version_field(),
+            **self._hwid_report_fields(),
         }
         try:
             # A network failure must raise here, never reach on_failure / os._exit.
@@ -1585,11 +1749,22 @@ class AuthForgeClient:
         the app did not give its version."""
         return {"appVersion": self.app_version} if self.app_version else {}
 
+    def _hwid_report_fields(self) -> Dict[str, str]:
+        """What a validation, a renewal and an offline activation say about
+        the HWID they carry: where it came from, which read gave the machine
+        id, or why the SDK fell back and whether the fallback has a network
+        address. The server records it in the auth log and decides nothing
+        from it."""
+        state = self._require_hwid()
+        return _hwid_report_fields(state.source, state.read, state.reason, state.address)
+
     def login(self, license_key: str) -> bool:
         """Activate online (``POST /auth/validate``) and start the background
         checks. Returns ``False`` on failure, reported through ``on_failure``
         and :meth:`get_last_failure`; never ends the process unless
-        ``exit_on_failure`` is set."""
+        ``exit_on_failure`` is set. On a machine that has no usable device ID
+        (see :meth:`get_hwid_source`) the failure is ``hwid_override_required``
+        and no request is sent."""
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
 
@@ -1617,6 +1792,7 @@ class AuthForgeClient:
         if not license_key or not isinstance(license_key, str):
             raise ValueError("license_key must be a non-empty string")
         try:
+            self._require_hwid()
             body: Dict[str, Any] = {
                 "appId": self.app_id,
                 **self._app_secret_field(),
@@ -1627,6 +1803,7 @@ class AuthForgeClient:
             if self.ttl_seconds is not None:
                 body["ttlSeconds"] = self.ttl_seconds
             body.update(self._app_version_field())
+            body.update(self._hwid_report_fields())
             response_obj = self._post_json("/auth/validate", body)
             expected_nonce = str(body.get("nonce", "")).strip()
             parsed = self._parse_validate_success(
@@ -1711,17 +1888,20 @@ class AuthForgeClient:
             if isinstance(license_key, str) and license_key.strip()
             else None
         )
+        # Settled here, not under the client's lock: a first use may read the
+        # machine id once more.
+        hwid = self._hwid
         with self._lock:
             current_session = self._session_token
             current_license = self._license_key
             current_kind = self._session_kind
-            hwid = self._hwid
 
         # An offline session has no server session and must never phone home
         # on its own. Callers who pass an explicit license_key/session_token
         # are asking about a *different* credential and get the normal paths.
         if current_kind == "offline" and resolved_session is None and explicit_license is None:
             raise ValueError("offline_session")
+        self._require_hwid()
 
         resolved_session = resolved_session or current_session
 
@@ -1929,6 +2109,7 @@ class AuthForgeClient:
         if self.ttl_seconds is not None:
             body["ttlSeconds"] = self.ttl_seconds
         body.update(self._app_version_field())
+        body.update(self._hwid_report_fields())
         try:
             response_obj = self._post_json("/auth/renew", body)
             if not self._is_success_status(response_obj.get("status")):
@@ -2288,6 +2469,7 @@ class AuthForgeClient:
             raise AuthForgeError("session_expired")
 
     def _validate_and_store(self, license_key: str) -> None:
+        self._require_hwid()
         body: Dict[str, Any] = {
             "appId": self.app_id,
             **self._app_secret_field(),
@@ -2298,6 +2480,7 @@ class AuthForgeClient:
         if self.ttl_seconds is not None:
             body["ttlSeconds"] = self.ttl_seconds
         body.update(self._app_version_field())
+        body.update(self._hwid_report_fields())
         # Network failures surface once, as login_failed / network_error.
         response_obj = self._post_json("/auth/validate", body)
         expected_nonce = str(body.get("nonce", "")).strip()
@@ -2592,34 +2775,120 @@ class AuthForgeClient:
             raise AuthForgeError("response_not_json_object")
         return obj
 
-    def _get_hwid(self) -> str:
+    def _resolve_hwid(self, hwid_override: Optional[str]) -> Optional[_HwidState]:
+        """At construction: the settled HWID for an override or a machine id
+        that was read, or ``None`` (pending) when the machine id could not be
+        read. Nothing is decided then: see :meth:`_settle_hwid`."""
+        if isinstance(hwid_override, str):
+            trimmed = hwid_override.strip()
+            if trimmed:
+                return _HwidState(trimmed, "override")
+        outcome: Dict[str, Any] = {}
+        machine_id = _read_os_machine_id([], late=False, outcome=outcome)
+        if not machine_id:
+            return None
+        return _HwidState(
+            hwid_from_machine_id(self.app_id, machine_id),
+            "machine-id",
+            read="retry" if outcome.get("attempt") == 2 else "first",
+        )
+
+    def _settle_hwid(self) -> _HwidState:
+        """The HWID with its source, fixed from here on.
+
+        A client whose machine id could not be read at construction reads it
+        once more at the first use of the HWID (a slow start at logon may be
+        over by then) and falls back to the legacy fingerprint, with one
+        warning, only when that fails too. One client never reports two
+        HWIDs: concurrent first uses settle once."""
+        state = self._hwid_state
+        if state is not None:
+            return state
+        with self._hwid_settle_lock:
+            if self._hwid_state is None:
+                self._hwid_state = self._late_hwid()
+            return self._hwid_state
+
+    def _late_hwid(self) -> _HwidState:
         reasons: List[str] = []
-        machine_id = _read_os_machine_id(reasons)
+        outcome: Dict[str, Any] = {}
+        machine_id = _read_os_machine_id(reasons, late=True, outcome=outcome)
         if machine_id:
-            self._hwid_source = "machine-id"
-            return hwid_from_machine_id(self.app_id, machine_id)
-        self._hwid_source = "legacy"
+            return _HwidState(hwid_from_machine_id(self.app_id, machine_id), "machine-id", read="late")
+        why = "; ".join(reasons) or "unknown"
+        mac = self._safe_mac_address()
+        if self._is_random_node(mac):
+            # uuid.getnode() found no network address and made a number up.
+            # A fingerprint built on it is new in every process: each start
+            # would be another device to the license server. Refuse instead.
+            detail = (
+                f"the OS machine id could not be read ({why}) and no network address was found, "
+                "so the fallback fingerprint would be a new random value on every start"
+            )
+            _warn(
+                f"AuthForge: this machine has no usable device ID ({detail}); set hwid_override. "
+                f"See {_HWID_OVERRIDE_DOCS_URL}"
+            )
+            return _HwidState(
+                "",
+                "unavailable",
+                error=(
+                    f"hwid_override_required: this machine has no usable device ID: {detail}. "
+                    "Set hwid_override to an identifier you control. "
+                    f"See {_HWID_OVERRIDE_DOCS_URL}"
+                ),
+            )
+        code = outcome.get("code")
+        state = _HwidState(
+            hwid_from_machine_id(self.app_id, "legacy:" + self._legacy_fingerprint(mac)),
+            "legacy",
+            reason=code if code in _HWID_FALLBACK_REASONS else "error",
+            address="none" if self._is_missing_address(mac) else "found",
+        )
         _warn(
-            f"AuthForge: could not read the OS machine id ({'; '.join(reasons) or 'unknown'}); "
+            f"AuthForge: could not read the OS machine id ({why}); "
             "using the legacy fingerprint as the HWID"
         )
-        return hwid_from_machine_id(self.app_id, "legacy:" + self._legacy_fingerprint())
+        return state
+
+    def _hwid_unusable_error(self) -> Optional["AuthForgeError"]:
+        """The ``hwid_override_required`` error of a machine without a usable
+        device ID (a new exception each time), or ``None``. Settles."""
+        state = self._settle_hwid()
+        if state.error is None:
+            return None
+        return AuthForgeError("hwid_override_required", state.error)
+
+    def _require_hwid(self) -> _HwidState:
+        """The settled HWID; raises ``hwid_override_required`` when the
+        machine has none. Called before any request or file that carries the
+        HWID is built, so nothing is sent or written without one."""
+        error = self._hwid_unusable_error()
+        if error is not None:
+            raise error
+        return self._settle_hwid()
+
+    @staticmethod
+    def _is_random_node(mac: str) -> bool:
+        """True for the legacy fingerprint's network address input when it is
+        the random number ``uuid.getnode()`` returns without a hardware
+        address: 48 bits with the multicast bit set."""
+        if not re.fullmatch(r"[0-9a-f]{12}", mac):
+            return False
+        return bool(int(mac, 16) & _RANDOM_NODE_BIT)
+
+    @staticmethod
+    def _is_missing_address(mac: str) -> bool:
+        return mac == "mac-unavailable" or re.fullmatch(r"0+", mac) is not None
 
     # Pre-2.0 fingerprint, kept only as the fallback when no OS machine id is readable.
-    def _legacy_fingerprint(self) -> str:
-        mac = self._safe_mac_address()
+    def _legacy_fingerprint(self, mac: Optional[str] = None) -> str:
+        if mac is None:
+            mac = self._safe_mac_address()
         cpu = self._safe_cpu_info()
         disk = self._safe_disk_serial()
         material = f"mac:{mac}|cpu:{cpu}|disk:{disk}"
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
-
-    def _resolve_hwid(self, hwid_override: Optional[str]) -> str:
-        if isinstance(hwid_override, str):
-            trimmed = hwid_override.strip()
-            if trimmed:
-                self._hwid_source = "override"
-                return trimmed
-        return self._get_hwid()
 
     def _safe_mac_address(self) -> str:
         try:
