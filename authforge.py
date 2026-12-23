@@ -998,6 +998,12 @@ _UUID_TOKEN_RE = re.compile(
     r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 )
 _MACOS_VOLUME_MOUNT_POINTS = ("/System/Volumes/Data", "/")
+# Seconds a command of the legacy fingerprint's disk input may take. The
+# macOS storage report gets longer: a Mac reaches it only after ioreg failed,
+# often because it is busy, and a report that ran out of time would be
+# another disk input, so another HWID, on that start.
+_DISK_COMMAND_TIMEOUT = 2
+_MACOS_STORAGE_REPORT_TIMEOUT = 10
 
 
 def hwid_from_machine_id(app_id: str, machine_id: str) -> str:
@@ -1474,8 +1480,10 @@ class AuthForgeClient:
         When the OS machine id could not be read at construction, the first
         call that needs the HWID (this one included) reads it once more,
         which on macOS can take up to 5 s, before the SDK falls back to the
-        legacy fingerprint. The empty string when the machine has no usable
-        device ID (:meth:`get_hwid_source` is then ``"unavailable"``).
+        legacy fingerprint, whose disk command can take up to 2 s on Windows
+        and Linux and up to 10 s on macOS. The empty string when the machine
+        has no usable device ID (:meth:`get_hwid_source` is then
+        ``"unavailable"``).
         """
         return self._hwid
 
@@ -1488,9 +1496,10 @@ class AuthForgeClient:
         with hardware or network changes. One line on stderr then names the
         reason.
 
-        ``"unavailable"``: the machine id could not be read and the machine
-        has no network address either, so the fingerprint would be a new
-        random value on every start. The client then has no HWID
+        ``"unavailable"``: the machine id could not be read and Python found
+        no network address either (no interface, or none with an IPv4
+        address), so the fingerprint would be a new random value on every
+        start. The client then has no HWID
         (:meth:`get_hwid` is ``""``) and every call that needs one fails with
         ``hwid_override_required`` until the app passes ``hwid_override``."""
         return self._hwid_source
@@ -2841,17 +2850,30 @@ class AuthForgeClient:
         state = self._hwid_state
         if state is not None:
             return state
+        line: Optional[str] = None
         with self._hwid_settle_lock:
-            if self._hwid_state is None:
-                self._hwid_state = self._late_hwid()
-            return self._hwid_state
+            state = self._hwid_state
+            if state is None:
+                state, line = self._late_hwid()
+                self._hwid_state = state
+        # The line is written after the result is stored and the lock is
+        # released, once, by the call that settled: an app whose stderr is a
+        # log writer that asks this client for its HWID gets the settled
+        # value, where a write from inside the settling would wait for its
+        # own lock for ever.
+        if line is not None:
+            _warn(line)
+        return state
 
-    def _late_hwid(self) -> _HwidState:
+    def _late_hwid(self) -> Tuple[_HwidState, Optional[str]]:
+        """The second read and, when it fails, the fallback or the refusal:
+        the state to settle on and the stderr line that goes with it, which
+        the caller writes once the state is stored. Writes nothing itself."""
         reasons: List[str] = []
         outcome: Dict[str, Any] = {}
         machine_id = _read_os_machine_id(reasons, late=True, outcome=outcome)
         if machine_id:
-            return _HwidState(hwid_from_machine_id(self.app_id, machine_id), "machine-id", read="late")
+            return _HwidState(hwid_from_machine_id(self.app_id, machine_id), "machine-id", read="late"), None
         why = "; ".join(reasons) or "unknown"
         mac = self._safe_mac_address()
         if self._is_random_node(mac):
@@ -2862,11 +2884,7 @@ class AuthForgeClient:
                 f"the OS machine id could not be read ({why}) and no network address was found, "
                 "so the fallback fingerprint would be a new random value on every start"
             )
-            _warn(
-                f"AuthForge: this machine has no usable device ID ({detail}); set hwid_override. "
-                f"See {_HWID_OVERRIDE_DOCS_URL}"
-            )
-            return _HwidState(
+            unusable = _HwidState(
                 "",
                 "unavailable",
                 error=(
@@ -2875,6 +2893,10 @@ class AuthForgeClient:
                     f"See {_HWID_OVERRIDE_DOCS_URL}"
                 ),
             )
+            return unusable, (
+                f"AuthForge: this machine has no usable device ID ({detail}); set hwid_override. "
+                f"See {_HWID_OVERRIDE_DOCS_URL}"
+            )
         code = outcome.get("code")
         state = _HwidState(
             hwid_from_machine_id(self.app_id, "legacy:" + self._legacy_fingerprint(mac)),
@@ -2882,11 +2904,10 @@ class AuthForgeClient:
             reason=code if code in _HWID_FALLBACK_REASONS else "error",
             address="none" if self._is_missing_address(mac) else "found",
         )
-        _warn(
+        return state, (
             f"AuthForge: could not read the OS machine id ({why}); "
             "using the legacy fingerprint as the HWID"
         )
-        return state
 
     def _hwid_unusable_error(self) -> Optional["AuthForgeError"]:
         """The ``hwid_override_required`` error of a machine without a usable
@@ -2954,21 +2975,24 @@ class AuthForgeClient:
                 # The whole report, as printed: the volume UUID is looked up
                 # in it. _run_command() would compact it and keep 256
                 # characters, which hold the free space of the first volume.
-                report = self._command_output(["/usr/sbin/system_profiler", "SPStorageDataType"])
+                report = self._command_output(
+                    ["/usr/sbin/system_profiler", "SPStorageDataType"],
+                    timeout=_MACOS_STORAGE_REPORT_TIMEOUT,
+                )
                 return "unavailable" if report is None else _macos_disk_input(report)
         except Exception:
             pass
         return "disk-unavailable"
 
-    def _command_output(self, command: list[str]) -> Optional[str]:
+    def _command_output(self, command: list[str], *, timeout: float) -> Optional[str]:
         """What ``command`` printed, as it printed it, or ``None`` when it
-        could not run, failed or took longer than 2 s: the same run as
-        :meth:`_run_command`, without its compaction and cut."""
+        could not run, failed or took longer than ``timeout`` seconds: the
+        same run as :meth:`_run_command`, without its compaction and cut."""
         try:
             output = subprocess.check_output(
                 command,
                 stderr=subprocess.DEVNULL,
-                timeout=2,
+                timeout=timeout,
             )
             return output.decode("utf-8", errors="ignore")
         except Exception:
@@ -2979,7 +3003,7 @@ class AuthForgeClient:
             output = subprocess.check_output(
                 command,
                 stderr=subprocess.DEVNULL,
-                timeout=2,
+                timeout=_DISK_COMMAND_TIMEOUT,
             )
             cleaned = " ".join(output.decode("utf-8", errors="ignore").split())
             return cleaned[:256] if cleaned else "empty"

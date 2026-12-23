@@ -2146,7 +2146,7 @@ class HwidV2Tests(unittest.TestCase):
             "authforge.sys.stderr", io.StringIO()
         ), patch.object(authforge.uuid, "getnode", return_value=_REAL_NODE):
             client = self._make_client()
-            # The disk input is read once and held: its command has a 2 s
+            # The disk input is read once and held: its command has a
             # deadline, and one that answers in time on one run and not on the
             # next gives two inputs. (Up to 3.2.0 the input on macOS also held
             # the free space of the first volume.)
@@ -2158,6 +2158,76 @@ class HwidV2Tests(unittest.TestCase):
                 self.assertEqual(
                     client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:" + fingerprint)
                 )
+
+    def test_a_stderr_writer_that_asks_for_the_hwid_gets_the_settled_one(self) -> None:
+        # An app may send stderr to a log writer that puts the device ID on
+        # every line. The fallback warning and the refusal line are written
+        # after the HWID is stored and the lock released, so such a writer
+        # gets the settled value; written from inside the settling, it would
+        # wait for the client's own lock for ever.
+        class AskingWriter:
+            def __init__(self) -> None:
+                self.client = None
+                self.lines: list = []
+                self.seen: list = []
+                self.lock_held: list = []
+
+            def write(self, text: str) -> int:
+                if text.strip():
+                    self.lock_held.append(self.client._hwid_settle_lock.locked())
+                    self.seen.append((self.client.get_hwid(), self.client.get_hwid_source()))
+                    self.lines.append(text.rstrip("\n"))
+                return len(text)
+
+            def flush(self) -> None:
+                pass
+
+        unreadable = {"result": "no-file"}
+        paths = (
+            (
+                "fallback",
+                _REAL_NODE,
+                (_legacy_hwid("test-app", "aabbccddeeff"), "legacy"),
+                _fallback_warning("late read: no-file"),
+            ),
+            ("refusal", _RANDOM_NODE, ("", "unavailable"), HwidOverrideRequiredTests.WARNING),
+        )
+        for path, node, settled, line in paths:
+            for index, first_use in enumerate(("get_hwid", "get_hwid_source")):
+                with self.subTest(path=path, first_use=first_use), _fake_machine(
+                    unreadable, unreadable, node=node
+                ) as machine:
+                    writer = AskingWriter()
+                    with patch("authforge.sys.stderr", writer):
+                        client = self._make_client()
+                        writer.client = client
+                        self.assertEqual(writer.lines, [])
+                        result: list = []
+                        # In a thread with a deadline: a write that waits for
+                        # the lock fails this test and does not stop the suite.
+                        thread = threading.Thread(
+                            target=lambda: result.append(getattr(client, first_use)()), daemon=True
+                        )
+                        thread.start()
+                        thread.join(timeout=10)
+                        self.assertFalse(
+                            thread.is_alive(),
+                            "the line was written while the HWID was being settled: the writer's "
+                            "question for the HWID waits for the lock",
+                        )
+                        self.assertEqual(result, [settled[index]])
+                        # One line, written once, and the writer saw the HWID
+                        # the client keeps.
+                        self.assertEqual(writer.lines, [line])
+                        self.assertEqual(writer.seen, [settled])
+                        # Written with the lock released, not only after the
+                        # result was stored: a writer may hand the line to
+                        # another thread that uses the client.
+                        self.assertEqual(writer.lock_held, [False])
+                        self.assertEqual((client.get_hwid(), client.get_hwid_source()), settled)
+                        self.assertEqual(writer.lines, [line])
+                    self.assertEqual(machine.calls, ["construction", "late"])
+                    self.assertEqual(machine.warnings(), [])
 
     def test_concurrent_first_uses_settle_once(self) -> None:
         for late, source in (({"result": "timeout"}, "legacy"), (_READ_OK, "machine-id")):
@@ -2419,6 +2489,73 @@ class HwidV2Tests(unittest.TestCase):
                 )
         self.assertEqual(reasons, [f"{missing} does not exist", f"{empty} holds no usable id"])
 
+    # The address and processor inputs of the legacy fingerprint ---------------
+
+    def test_the_address_input_is_uuid_getnode_in_twelve_lower_case_hex_digits(self) -> None:
+        client = self._make_client(hwid_override="inputs-test")
+        for node, expected in (
+            (0xAABBCCDDEEFF, "aabbccddeeff"),
+            (0x0000000ABCDE, "0000000abcde"),
+            (0x02AF05000001, "02af05000001"),
+            (0, "000000000000"),
+            (_RANDOM_NODE, "0123456789ab"),
+        ):
+            with self.subTest(node=expected), patch.object(authforge.uuid, "getnode", return_value=node):
+                self.assertEqual(client._safe_mac_address(), expected)
+        with patch.object(authforge.uuid, "getnode", side_effect=OSError("no node")):
+            self.assertEqual(client._safe_mac_address(), "mac-unavailable")
+
+    def test_the_processor_input_is_platform_processor_then_platform_machine(self) -> None:
+        client = self._make_client(hwid_override="inputs-test")
+        failed = OSError("uname failed")
+
+        def cpu(processor, machine) -> str:
+            def stub(value) -> dict:
+                return {"side_effect": value} if isinstance(value, BaseException) else {"return_value": value}
+
+            with patch.object(authforge.platform, "processor", **stub(processor)), patch.object(
+                authforge.platform, "machine", **stub(machine)
+            ):
+                return client._safe_cpu_info()
+
+        # platform.processor() first: on Windows it is the long name, and
+        # platform.machine() ("AMD64") is only taken when it is empty, as on
+        # many Linux systems.
+        self.assertEqual(cpu("Intel64 Family 6 Model 154 Stepping 3, GenuineIntel", "AMD64"), (
+            "Intel64 Family 6 Model 154 Stepping 3, GenuineIntel"
+        ))
+        self.assertEqual(cpu("arm", "arm64"), "arm")
+        self.assertEqual(cpu("", "x86_64"), "x86_64")
+        # The value as it is: no trimming, no other case.
+        self.assertEqual(cpu(" Intel(R) Core(TM) ", "AMD64"), " Intel(R) Core(TM) ")
+        self.assertEqual(cpu("", ""), "cpu-unavailable")
+        self.assertEqual(cpu(failed, "x86_64"), "cpu-unavailable")
+        self.assertEqual(cpu("", failed), "cpu-unavailable")
+
+    def test_the_fingerprint_is_made_of_the_address_the_processor_and_the_disk_input_as_read(self) -> None:
+        # From the three OS calls to the HWID, with no helper of the SDK
+        # stubbed but the disk command: what 3.2.0 sent for these values.
+        with patch.object(authforge, "_read_os_machine_id", return_value=None), patch(
+            "authforge.sys.stderr", io.StringIO()
+        ), patch.object(authforge.uuid, "getnode", return_value=0x0000000ABCDE), patch.object(
+            authforge.platform, "processor", return_value=""
+        ), patch.object(authforge.platform, "machine", return_value="x86_64"), patch.object(
+            AuthForgeClient, "_safe_disk_serial", return_value="S4EWNX0M123456"
+        ):
+            client = self._make_client()
+            self.assertEqual(client.get_hwid_source(), "legacy")
+            self.assertEqual(
+                client.get_hwid(),
+                authforge.hwid_from_machine_id(
+                    "test-app",
+                    "legacy:"
+                    + authforge.hashlib.sha256(b"mac:0000000abcde|cpu:x86_64|disk:S4EWNX0M123456").hexdigest(),
+                ),
+            )
+            # The same value written out, so that a change to the hash or to
+            # hwid_from_machine_id does not move the expectation with it.
+            self.assertEqual(client.get_hwid(), "bbc05183104ae1dfa38331f064196ee6abebced3120c30a4ade85f26e8a84055")
+
     # The disk input of the legacy fingerprint ---------------------------------
 
     def _on(self, system: str, output):
@@ -2455,10 +2592,13 @@ class HwidV2Tests(unittest.TestCase):
         value, runs = self._on("Darwin", report.encode("utf-8"))
         self.assertEqual(value, uuid_text)
         self.assertRegex(value, r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-        # The same command, deadline and stderr handling as 3.2.0.
+        # One run, with stderr dropped as in 3.2.0. It has 10 s (3.2.0 gave
+        # it 2): a report that ran out of time is another disk input, so
+        # another HWID on that start, and a Mac reaches this only after
+        # ioreg failed, often because it is busy.
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0].args, (["/usr/sbin/system_profiler", "SPStorageDataType"],))
-        self.assertEqual(runs[0].kwargs, {"stderr": subprocess.DEVNULL, "timeout": 2})
+        self.assertEqual(runs[0].kwargs, {"stderr": subprocess.DEVNULL, "timeout": 10})
         # The free space changed, a disk image was mounted, the update mount
         # is gone: the same input every time.
         for name in (
@@ -2535,7 +2675,7 @@ class HwidV2Tests(unittest.TestCase):
         first = authforge._macos_disk_input(report())
         self.assertRegex(first, r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
         self.assertEqual(authforge._macos_disk_input(report()), first)
-        # The client runs the same command with its 2 s deadline.
+        # The client runs the same command with its 10 s deadline.
         client = self._make_client(hwid_override="disk-input-test")
         self.assertIn(client._safe_disk_serial(), (first, "unavailable"))
 
