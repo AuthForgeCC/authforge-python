@@ -2146,10 +2146,17 @@ class HwidV2Tests(unittest.TestCase):
             "authforge.sys.stderr", io.StringIO()
         ), patch.object(authforge.uuid, "getnode", return_value=_REAL_NODE):
             client = self._make_client()
-            material = f"mac:aabbccddeeff|cpu:{client._safe_cpu_info()}|disk:{client._safe_disk_serial()}"
-            fingerprint = authforge.hashlib.sha256(material.encode("utf-8")).hexdigest()
-            self.assertEqual(client._legacy_fingerprint(), fingerprint)
-            self.assertEqual(client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:" + fingerprint))
+            # The disk input is read once and held: on macOS it is the start of
+            # the system_profiler storage report, which holds the free space
+            # of the first volume and so differs from one run to the next.
+            disk = client._safe_disk_serial()
+            with patch.object(authforge.AuthForgeClient, "_safe_disk_serial", return_value=disk):
+                material = f"mac:aabbccddeeff|cpu:{client._safe_cpu_info()}|disk:{disk}"
+                fingerprint = authforge.hashlib.sha256(material.encode("utf-8")).hexdigest()
+                self.assertEqual(client._legacy_fingerprint(), fingerprint)
+                self.assertEqual(
+                    client.get_hwid(), authforge.hwid_from_machine_id("test-app", "legacy:" + fingerprint)
+                )
 
     def test_concurrent_first_uses_settle_once(self) -> None:
         for late, source in (({"result": "timeout"}, "legacy"), (_READ_OK, "machine-id")):
@@ -2352,8 +2359,11 @@ class HwidV2Tests(unittest.TestCase):
             ("timeout", subprocess.TimeoutExpired(["/usr/sbin/ioreg"], 2), "ioreg timed out after 2 s"),
             (
                 "spawn error",
-                OSError(35, "Resource temporarily unavailable"),
-                "ioreg could not run: OSError: [Errno 35] Resource temporarily unavailable",
+                # Errno 24 is EMFILE on Linux, macOS and Windows alike, and no
+                # subclass of OSError stands for it. (35 is EAGAIN on macOS,
+                # where Python turns it into a BlockingIOError.)
+                OSError(24, "Too many open files"),
+                "ioreg could not run: OSError: [Errno 24] Too many open files",
             ),
             (
                 "non-zero exit",
